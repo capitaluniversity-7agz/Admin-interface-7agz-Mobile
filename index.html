@@ -1,0 +1,3233 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>لوحة الإدارة — نظام حجز المعامل</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<!-- ══ Firebase SDK ══ -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.8.0/firebase-app.js";
+  import { getDatabase, ref, set, get, onValue, remove, update }
+    from "https://www.gstatic.com/firebasejs/11.8.0/firebase-database.js";
+
+  // ══ نفس إعدادات Firebase بتاع صفحة الطلاب ══
+  const firebaseConfig = {
+    apiKey: "AIzaSyAZ8L9mSYMxRj98b8pa-BHIrIucMxjHwnk",
+    authDomain: "capital-univ.firebaseapp.com",
+    databaseURL: "https://capital-univ-default-rtdb.firebaseio.com",
+    projectId: "capital-univ",
+    storageBucket: "capital-univ.firebasestorage.app",
+    messagingSenderId: "878400469617",
+    appId: "1:878400469617:web:3feb646a853d24afd0f9d0",
+    measurementId: "G-XCN7RZY9XP"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db  = getDatabase(app);
+  window._fb = { db, ref, set, get, onValue, remove, update };
+
+  // ══ Live listener — كل تغيير من الطلاب يظهر فوراً للأدمن ══
+  onValue(ref(db, 'bookings'), (snap) => {
+    const raw = snap.exists() ? snap.val() : {};
+    const newDB = Object.values(raw);
+    processSyncUpdate(newDB);
+    // خزّن الـ keys علشان نقدر نحذف بـ key
+    window._fbBookingKeys = snap.exists() ? snap.val() : {};
+  });
+
+  // ══ Live listener للـ attendance ══
+  onValue(ref(db, 'attendance'), (snap) => {
+    if (!snap.exists()) return;
+    const raw = snap.val();
+    window.attendanceDB = Object.values(raw);
+    window._fbAttendKeys = raw;
+    if (document.getElementById('page-attendance')?.classList.contains('active')) {
+      renderAttendLog(); renderAttendTable(); updateAttendStats();
+    }
+    updateBadges();
+  });
+
+  // ══ Live listener لـ QR tokens ══
+  onValue(ref(db, 'qrTokens'), (snap) => {
+    if (!snap.exists()) return;
+    window._fbQRTokens = snap.val(); // { studentID: qrDataJSON }
+  });
+
+  // ══ دالة حفظ الحجوزات من الأدمن لـ Firebase ══
+  window.saveBookingsToFirebase = function(arr) {
+    const obj = {};
+    arr.forEach((b, i) => {
+      const key = b._key || (b.ID + '_' + (b.Lab||'').replace(/\s/g,'_') + '_' + i);
+      b._key = key;
+      obj[key] = b;
+    });
+    set(ref(db, 'bookings'), obj);
+    window._fbBookingKeys = obj;
+  };
+
+  // ══ دالة حفظ الـ attendance من الأدمن ══
+  window.saveAttendanceToFirebase = function(arr) {
+    const obj = {};
+    arr.forEach((a, i) => {
+      const key = a._key || (a.ID + '_' + (a.Lab||'').replace(/\s/g,'_') + '_' + i);
+      a._key = key;
+      obj[key] = a;
+    });
+    set(ref(db, 'attendance'), obj);
+    // إشعار الطلاب بآخر تحديث
+    if (arr.length > 0) {
+      const last = arr[arr.length - 1];
+      set(ref(db, 'attendanceUpdates'), {
+        ID: String(last.ID), Lab: last.Lab, status: last.status,
+        scannedAt: last.scannedAt, ts: Date.now()
+      });
+    }
+  };
+</script>
+
+<style>
+:root {
+  --navy:       #001f4d;
+  --navy-mid:   #003080;
+  --navy-light: #0044a8;
+  --gold:       #c9a84c;
+  --gold-light: #f0d080;
+  --bg:         #f0f4fb;
+  --card-bg:    #ffffff;
+  --input-bg:   #f8fafd;
+  --border:     #e0e8f5;
+  --text:       #1a2a3a;
+  --text-muted: #6b7a8d;
+  --success:    #0d9e6e;
+  --danger:     #e03030;
+  --warning:    #e08020;
+  --waiting:    #2980d9;
+  --shadow:     0 4px 24px rgba(0,31,77,0.10);
+  --shadow-lg:  0 10px 40px rgba(0,31,77,0.15);
+  --sidebar-w:  260px;
+}
+body.dark {
+  --bg: #0d1829;
+  --card-bg: #15243a;
+  --input-bg: #0d1829;
+  --border: #1e3050;
+  --text: #e8f0fe;
+  --text-muted: #8aaacb;
+  --shadow: 0 4px 24px rgba(0,0,0,0.4);
+  --shadow-lg: 0 10px 40px rgba(0,0,0,0.5);
+}
+
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Cairo',sans-serif; background:var(--bg); color:var(--text); min-height:100vh; transition:background .3s,color .3s; }
+
+/* ─── قبل اللوجين: إخفاء السايدبار والمحتوى ─── */
+body:not(.logged-in) #sidebar { display: none !important; }
+body:not(.logged-in) #mainContent { display: none !important; }
+
+/* ─── SIDEBAR ─── */
+.sidebar {
+  width: var(--sidebar-w);
+  background: linear-gradient(180deg,#001233 0%,#003080 100%);
+  height: 100vh;
+  position: fixed;
+  top: 0; right: 0;
+  display: flex;
+  flex-direction: column;
+  z-index: 200;
+  transition: transform .3s cubic-bezier(.25,.8,.25,1);
+  box-shadow: -4px 0 20px rgba(0,0,0,.3);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* ─── MAIN ─── */
+.main-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+/* ═══ ديسكتوب — السايدبار ظاهر دايماً ═══ */
+@media (min-width: 1025px) {
+  .sidebar {
+    transform: translateX(0);
+  }
+  .main-content {
+    margin-right: var(--sidebar-w);
+    width: calc(100% - var(--sidebar-w));
+  }
+  .hamburger { display: none !important; }
+  #sidebarBackdrop { display: none !important; }
+  .mobile-bottom-nav { display: none !important; }
+}
+
+/* ═══ موبايل وتابلت — السايدبار مختفي تماماً ═══ */
+@media (max-width: 1024px) {
+  /* إخفاء السايدبار الجانبي نهائياً */
+  .sidebar {
+    display: none !important;
+  }
+  #sidebarBackdrop { display: none !important; }
+  .hamburger { display: none !important; }
+  .main-content {
+    margin-right: 0 !important;
+    width: 100% !important;
+    padding-bottom: 70px; /* مساحة لـ bottom nav */
+  }
+}
+
+/* ═══ Bottom Navigation Bar ═══ */
+.mobile-bottom-nav {
+  display: none;
+  position: fixed;
+  bottom: 0; left: 0; right: 0;
+  background: linear-gradient(180deg,#001233 0%,#003080 100%);
+  z-index: 500;
+  box-shadow: 0 -4px 20px rgba(0,0,0,0.3);
+  padding: 0;
+  height: 65px;
+  align-items: stretch;
+}
+
+@media (max-width: 1024px) {
+  .mobile-bottom-nav {
+    display: flex;
+  }
+}
+
+.mob-nav-item {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: rgba(255,255,255,0.6);
+  font-size: 0.6rem;
+  font-weight: 700;
+  gap: 4px;
+  padding: 8px 2px 10px;
+  border: none;
+  background: transparent;
+  transition: all .2s;
+  position: relative;
+  font-family: 'Cairo', sans-serif;
+  border-top: 3px solid transparent;
+}
+
+.mob-nav-item i {
+  font-size: 1.15rem;
+}
+
+.mob-nav-item.active {
+  color: var(--gold-light);
+  border-top-color: var(--gold);
+  background: rgba(255,255,255,0.07);
+}
+
+.mob-nav-item:active {
+  background: rgba(255,255,255,0.12);
+}
+
+.mob-nav-badge {
+  position: absolute;
+  top: 5px;
+  right: calc(50% - 18px);
+  background: var(--danger);
+  color: white;
+  font-size: 0.55rem;
+  font-weight: 900;
+  padding: 1px 5px;
+  border-radius: 20px;
+  min-width: 16px;
+  text-align: center;
+  line-height: 1.4;
+}
+
+.mob-nav-badge.gold { background: var(--gold); }
+
+/* ─── SIDEBAR OVERLAY (للموبايل لو حد محتاجه) ─── */
+
+.sidebar-logo {
+  padding: 28px 20px 20px;
+  border-bottom: 1px solid rgba(255,255,255,.1);
+  text-align: center;
+}
+.sidebar-logo .logo-icon {
+  width:60px; height:60px; border-radius:50%; background:white;
+  margin:0 auto 10px; display:flex; align-items:center; justify-content:center;
+  font-size:1.6rem; color:var(--navy-mid);
+  box-shadow: 0 0 0 3px rgba(201,168,76,.6);
+}
+.sidebar-logo h2 { color:white; font-size:1rem; font-weight:900; line-height:1.4; }
+.sidebar-logo p { color:rgba(255,255,255,.6); font-size:.75rem; }
+
+.nav-menu { flex:1; padding:16px 0; overflow-y:auto; }
+.nav-section-title {
+  color: rgba(255,255,255,.4);
+  font-size: .65rem;
+  font-weight: 900;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  padding: 12px 20px 6px;
+}
+.nav-item {
+  display: flex; align-items: center; gap:12px;
+  padding: 12px 20px; cursor:pointer;
+  color: rgba(255,255,255,.75);
+  font-size: .88rem; font-weight:700;
+  border-right: 3px solid transparent;
+  transition: .2s;
+  position: relative;
+}
+.nav-item:hover { background:rgba(255,255,255,.07); color:white; }
+.nav-item.active {
+  background:rgba(201,168,76,.15);
+  color: var(--gold-light);
+  border-right-color: var(--gold);
+}
+.nav-item i { width:20px; text-align:center; font-size:.95rem; }
+.nav-badge {
+  margin-right: auto;
+  background: var(--danger);
+  color:white; font-size:.65rem; font-weight:900;
+  padding:2px 7px; border-radius:20px;
+}
+.nav-badge.gold { background: var(--gold); }
+
+.sidebar-footer {
+  padding:16px 20px;
+  border-top:1px solid rgba(255,255,255,.1);
+}
+.sidebar-footer .admin-info {
+  display:flex; align-items:center; gap:10px;
+  background:rgba(255,255,255,.07);
+  border-radius:12px; padding:10px;
+}
+.sidebar-footer .admin-avatar {
+  width:36px; height:36px; background:var(--gold);
+  border-radius:50%; display:flex; align-items:center; justify-content:center;
+  color:white; font-size:1rem; font-weight:900;
+}
+.sidebar-footer .admin-name { color:white; font-size:.82rem; font-weight:700; }
+.sidebar-footer .admin-role { color:rgba(255,255,255,.5); font-size:.7rem; }
+
+/* ─── TOPBAR ─── */
+.topbar {
+  background:var(--card-bg);
+  border-bottom:1px solid var(--border);
+  padding:14px 28px;
+  display:flex; align-items:center; justify-content:space-between;
+  position:sticky; top:0; z-index:50;
+  box-shadow: 0 2px 10px rgba(0,0,0,.05);
+  transition:background .3s;
+}
+.page-title { font-size:1.2rem; font-weight:900; color:var(--text); }
+.page-subtitle { font-size:.75rem; color:var(--text-muted); font-weight:600; }
+.topbar-actions { display:flex; align-items:center; gap:12px; }
+.topbar-btn {
+  background:var(--input-bg); border:1px solid var(--border);
+  border-radius:10px; padding:8px 14px;
+  color:var(--text); cursor:pointer;
+  font-family:'Cairo'; font-weight:700; font-size:.82rem;
+  display:flex; align-items:center; gap:6px;
+  transition:.2s;
+}
+.topbar-btn:hover { border-color:var(--gold); color:var(--gold); }
+.topbar-btn.primary { background:var(--navy-mid); color:white; border-color:var(--navy-mid); }
+.topbar-btn.primary:hover { background:var(--navy-light); }
+.topbar-btn.danger { background:var(--danger); color:white; border-color:var(--danger); }
+
+.live-badge {
+  background:rgba(13,158,110,.12); color:var(--success);
+  border:1px solid rgba(13,158,110,.3);
+  border-radius:20px; padding:4px 12px;
+  font-size:.72rem; font-weight:900;
+  display:flex; align-items:center; gap:5px;
+}
+.live-dot { width:7px; height:7px; border-radius:50%; background:var(--success); animation:pulse 1.5s infinite; }
+@keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:.3;} }
+
+/* ─── PAGES ─── */
+.page { display:none; padding:28px; animation:fadeIn .3s ease; }
+.page.active { display:block; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+
+/* ─── STAT CARDS ─── */
+.stats-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; margin-bottom:24px; }
+.stat-card {
+  background:var(--card-bg); border-radius:18px;
+  padding:20px; border:1px solid var(--border);
+  box-shadow:var(--shadow);
+  display:flex; align-items:center; gap:16px;
+  transition:.2s;
+}
+.stat-card:hover { box-shadow:var(--shadow-lg); transform:translateY(-2px); }
+.stat-icon {
+  width:52px; height:52px; border-radius:14px;
+  display:flex; align-items:center; justify-content:center;
+  font-size:1.3rem;
+}
+.stat-icon.blue { background:rgba(0,68,168,.1); color:var(--navy-light); }
+.stat-icon.green { background:rgba(13,158,110,.1); color:var(--success); }
+.stat-icon.orange { background:rgba(224,128,32,.1); color:var(--warning); }
+.stat-icon.red { background:rgba(224,48,48,.1); color:var(--danger); }
+.stat-icon.gold { background:rgba(201,168,76,.1); color:var(--gold); }
+
+.stat-val { font-size:2rem; font-weight:900; color:var(--text); line-height:1; }
+.stat-lbl { font-size:.78rem; color:var(--text-muted); font-weight:700; margin-top:3px; }
+.stat-change { font-size:.72rem; font-weight:700; margin-top:6px; }
+.stat-change.up { color:var(--success); }
+.stat-change.down { color:var(--danger); }
+
+/* ─── CHARTS ─── */
+.charts-row { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:24px; }
+.chart-card {
+  background:var(--card-bg); border-radius:18px;
+  padding:22px; border:1px solid var(--border);
+  box-shadow:var(--shadow);
+}
+.chart-card.full { grid-column:1/-1; }
+.card-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:18px; }
+.card-header h3 { font-size:.95rem; font-weight:900; color:var(--text); display:flex; align-items:center; gap:8px; }
+.card-header h3 i { color:var(--gold); }
+.chart-wrap { position:relative; height:220px; }
+.chart-wrap canvas { width:100%!important; }
+
+/* ─── TABLE ─── */
+.table-card {
+  background:var(--card-bg); border-radius:18px;
+  border:1px solid var(--border); box-shadow:var(--shadow);
+  overflow:hidden; margin-bottom:24px;
+}
+.table-toolbar {
+  padding:16px 20px; display:flex; align-items:center; gap:12px;
+  border-bottom:1px solid var(--border); flex-wrap:wrap;
+}
+.table-toolbar h3 { font-size:.95rem; font-weight:900; flex:1; }
+.tbl-search {
+  background:var(--input-bg); border:1px solid var(--border);
+  border-radius:10px; padding:8px 14px 8px 36px;
+  font-family:'Cairo'; font-size:.85rem; color:var(--text);
+  outline:none; transition:.2s; width:200px;
+}
+.tbl-search:focus { border-color:var(--gold); }
+.search-wrap { position:relative; }
+.search-wrap i { position:absolute; left:12px; top:50%; transform:translateY(-50%); color:var(--text-muted); font-size:.85rem; }
+
+.filter-select {
+  background:var(--input-bg); border:1px solid var(--border);
+  border-radius:10px; padding:8px 14px;
+  font-family:'Cairo'; font-size:.82rem; color:var(--text);
+  outline:none; cursor:pointer;
+}
+
+table { width:100%; border-collapse:collapse; }
+thead th {
+  background:var(--input-bg); color:var(--text-muted);
+  font-size:.72rem; font-weight:900; letter-spacing:.5px;
+  padding:11px 16px; text-align:right;
+  border-bottom:1px solid var(--border);
+}
+tbody tr { border-bottom:1px solid var(--border); transition:.15s; }
+tbody tr:last-child { border-bottom:none; }
+tbody tr:hover { background:rgba(0,48,128,.03); }
+tbody td { padding:12px 16px; font-size:.85rem; color:var(--text); }
+.td-name { font-weight:800; }
+.td-id { color:var(--text-muted); font-size:.78rem; font-family:monospace; }
+.td-device { color:var(--navy-mid); font-weight:700; font-size:.82rem; }
+
+.badge {
+  display:inline-flex; align-items:center; gap:4px;
+  padding:4px 10px; border-radius:20px;
+  font-size:.72rem; font-weight:800;
+}
+.badge-confirmed { background:rgba(13,158,110,.1); color:var(--success); border:1px solid rgba(13,158,110,.2); }
+.badge-waiting { background:rgba(41,128,217,.1); color:var(--waiting); border:1px solid rgba(41,128,217,.2); }
+.badge-cancelled { background:rgba(224,48,48,.1); color:var(--danger); border:1px solid rgba(224,48,48,.2); }
+
+.action-btns { display:flex; gap:6px; }
+.act-btn {
+  width:30px; height:30px; border-radius:8px; border:1px solid var(--border);
+  background:var(--input-bg); cursor:pointer;
+  display:flex; align-items:center; justify-content:center;
+  font-size:.8rem; transition:.2s; color:var(--text-muted);
+}
+.act-btn:hover { border-color:var(--danger); color:var(--danger); background:rgba(224,48,48,.05); }
+.act-btn.edit:hover { border-color:var(--navy-mid); color:var(--navy-mid); background:rgba(0,48,128,.05); }
+.act-btn.confirm-btn:hover { border-color:var(--success); color:var(--success); background:rgba(13,158,110,.05); }
+
+.pagination { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-top:1px solid var(--border); }
+.pagination-info { font-size:.78rem; color:var(--text-muted); font-weight:700; }
+.pagination-btns { display:flex; gap:5px; }
+.page-btn {
+  width:32px; height:32px; border-radius:8px;
+  border:1px solid var(--border); background:var(--input-bg);
+  cursor:pointer; font-family:'Cairo'; font-size:.82rem;
+  color:var(--text); display:flex; align-items:center; justify-content:center;
+  transition:.2s;
+}
+.page-btn.active { background:var(--navy-mid); color:white; border-color:var(--navy-mid); }
+.page-btn:hover:not(.active) { border-color:var(--gold); }
+
+/* ─── LABS PAGE ─── */
+.labs-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:16px; margin-bottom:24px; }
+.lab-mgmt-card {
+  background:var(--card-bg); border-radius:18px;
+  padding:20px; border:1px solid var(--border);
+  box-shadow:var(--shadow); position:relative; overflow:hidden;
+}
+.lab-mgmt-card::before {
+  content:''; position:absolute; top:0; right:0; left:0; height:4px;
+  background:var(--success);
+}
+.lab-mgmt-card.full::before { background:var(--warning); }
+.lab-mgmt-card.locked::before { background:var(--danger); }
+.lab-top { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+.lab-emoji { font-size:1.8rem; }
+.lab-title { font-size:.95rem; font-weight:900; color:var(--text); }
+.lab-meta { font-size:.75rem; color:var(--text-muted); font-weight:600; }
+.lab-stats { display:flex; gap:8px; margin-bottom:14px; }
+.lab-stat { flex:1; background:var(--input-bg); border-radius:10px; padding:10px; text-align:center; border:1px solid var(--border); }
+.lab-stat-val { font-size:1.3rem; font-weight:900; color:var(--navy-mid); }
+.lab-stat-lbl { font-size:.65rem; color:var(--text-muted); font-weight:700; }
+.lab-progress { height:6px; background:var(--border); border-radius:10px; overflow:hidden; margin-bottom:14px; }
+.lab-progress-fill { height:100%; border-radius:10px; transition:width .4s; background:linear-gradient(90deg,var(--success),#34d399); }
+.lab-progress-fill.warn { background:linear-gradient(90deg,var(--warning),#f6c06b); }
+.lab-progress-fill.full { background:linear-gradient(90deg,var(--danger),#f87171); }
+.lab-actions { display:flex; gap:8px; }
+.lab-action-btn {
+  flex:1; padding:8px; border-radius:10px; border:1px solid var(--border);
+  background:var(--input-bg); cursor:pointer;
+  font-family:'Cairo'; font-size:.78rem; font-weight:700;
+  color:var(--text); display:flex; align-items:center; justify-content:center; gap:5px;
+  transition:.2s;
+}
+.lab-action-btn:hover { border-color:var(--navy-mid); color:var(--navy-mid); }
+.lab-action-btn.danger:hover { border-color:var(--danger); color:var(--danger); }
+.lab-status-pill {
+  position:absolute; top:14px; left:14px;
+  padding:3px 10px; border-radius:20px;
+  font-size:.65rem; font-weight:900;
+}
+.pill-open { background:rgba(13,158,110,.1); color:var(--success); }
+.pill-full { background:rgba(224,128,32,.1); color:var(--warning); }
+.pill-locked { background:rgba(224,48,48,.1); color:var(--danger); }
+
+/* ─── NOTIFICATIONS ─── */
+.notif-list { display:flex; flex-direction:column; gap:10px; }
+.notif-item {
+  background:var(--card-bg); border-radius:14px;
+  padding:16px; border:1px solid var(--border);
+  display:flex; align-items:flex-start; gap:14px;
+  box-shadow:var(--shadow); transition:.2s;
+}
+.notif-item:hover { box-shadow:var(--shadow-lg); }
+.notif-item.unread { border-right:3px solid var(--navy-mid); }
+.notif-icon-wrap {
+  width:40px; height:40px; border-radius:12px;
+  display:flex; align-items:center; justify-content:center;
+  font-size:1.1rem; flex-shrink:0;
+}
+.ni-blue { background:rgba(0,68,168,.1); color:var(--navy-light); }
+.ni-green { background:rgba(13,158,110,.1); color:var(--success); }
+.ni-orange { background:rgba(224,128,32,.1); color:var(--warning); }
+.ni-red { background:rgba(224,48,48,.1); color:var(--danger); }
+.notif-content { flex:1; }
+.notif-title { font-weight:800; font-size:.88rem; color:var(--text); }
+.notif-msg { font-size:.78rem; color:var(--text-muted); margin-top:3px; line-height:1.5; }
+.notif-time { font-size:.7rem; color:var(--text-muted); margin-top:5px; }
+.notif-unread-dot { width:8px; height:8px; border-radius:50%; background:var(--navy-mid); margin-top:5px; flex-shrink:0; }
+
+/* ─── SETTINGS ─── */
+.settings-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+.settings-card {
+  background:var(--card-bg); border-radius:18px;
+  padding:22px; border:1px solid var(--border);
+  box-shadow:var(--shadow);
+}
+.settings-card h4 { font-size:.95rem; font-weight:900; margin-bottom:16px; display:flex; align-items:center; gap:8px; }
+.settings-card h4 i { color:var(--gold); }
+.setting-row {
+  display:flex; align-items:center; justify-content:space-between;
+  padding:12px 0; border-bottom:1px solid var(--border);
+}
+.setting-row:last-child { border-bottom:none; }
+.setting-label { font-size:.85rem; font-weight:700; color:var(--text); }
+.setting-desc { font-size:.72rem; color:var(--text-muted); margin-top:2px; }
+
+.toggle-switch { position:relative; width:44px; height:24px; cursor:pointer; }
+.toggle-switch input { opacity:0; width:0; height:0; }
+.toggle-track {
+  position:absolute; inset:0; border-radius:24px;
+  background:var(--border); transition:.3s;
+}
+.toggle-switch input:checked + .toggle-track { background:var(--navy-mid); }
+.toggle-knob {
+  position:absolute; top:3px; right:3px;
+  width:18px; height:18px; border-radius:50%;
+  background:white; transition:.3s;
+  box-shadow:0 1px 4px rgba(0,0,0,.2);
+}
+.toggle-switch input:checked ~ .toggle-knob { right:23px; }
+
+.settings-inp {
+  background:var(--input-bg); border:1px solid var(--border);
+  border-radius:10px; padding:9px 14px;
+  font-family:'Cairo'; font-size:.85rem; color:var(--text);
+  outline:none; width:100%; margin-top:10px; transition:.2s;
+}
+.settings-inp:focus { border-color:var(--gold); }
+.save-btn {
+  background:linear-gradient(135deg,var(--navy),var(--navy-mid));
+  color:white; border:none; border-radius:12px;
+  padding:11px 24px; font-family:'Cairo'; font-weight:700;
+  font-size:.88rem; cursor:pointer; margin-top:14px; transition:.2s;
+  width:100%;
+}
+.save-btn:hover { opacity:.9; transform:translateY(-1px); }
+
+/* ─── LOGIN ─── */
+#loginScreen {
+  position:fixed; inset:0;
+  background:linear-gradient(160deg,#001233 0%,#003080 60%,#00488a 100%);
+  display:flex; align-items:center; justify-content:center;
+  z-index:9999;
+}
+.login-box {
+  background:rgba(255,255,255,.05);
+  backdrop-filter:blur(20px);
+  border:1px solid rgba(255,255,255,.15);
+  border-radius:28px; padding:44px 40px;
+  width:380px; text-align:center;
+  box-shadow:0 30px 80px rgba(0,0,0,.4);
+}
+.login-logo {
+  width:90px; height:90px; background:white; border-radius:50%;
+  margin:0 auto 20px;
+  display:block;
+  overflow:hidden;
+  box-shadow:0 0 0 3px rgba(201,168,76,.6);
+}
+.login-logo img { width:100%; height:100%; object-fit:cover; border-radius:50%; display:block; }
+.login-title { color:white; font-size:1.4rem; font-weight:900; margin-bottom:5px; }
+.login-sub { color:rgba(255,255,255,.6); font-size:.82rem; margin-bottom:28px; }
+.login-inp {
+  width:100%; background:rgba(255,255,255,.08);
+  border:1px solid rgba(255,255,255,.2);
+  border-radius:12px; padding:13px 16px;
+  color:white; font-family:'Cairo'; font-size:.9rem;
+  outline:none; margin-bottom:14px; transition:.3s;
+}
+.login-inp::placeholder { color:rgba(255,255,255,.4); }
+.login-inp:focus { border-color:var(--gold); background:rgba(255,255,255,.12); }
+.login-btn {
+  width:100%; background:linear-gradient(135deg,var(--gold),#a07030);
+  border:none; color:white; border-radius:12px;
+  padding:13px; font-family:'Cairo'; font-weight:900;
+  font-size:.95rem; cursor:pointer; transition:.3s;
+  margin-top:5px;
+}
+.login-btn:hover { transform:translateY(-2px); box-shadow:0 8px 24px rgba(201,168,76,.4); }
+.login-error { color:#ff8080; font-size:.8rem; margin-top:-6px; margin-bottom:10px; display:none; }
+
+/* ─── MODAL ─── */
+.modal-overlay {
+  position:fixed; inset:0; background:rgba(0,0,0,.6);
+  backdrop-filter:blur(5px); display:none;
+  align-items:center; justify-content:center; z-index:1000; padding:20px;
+}
+.modal-overlay.show { display:flex; }
+.modal {
+  background:var(--card-bg); border-radius:22px;
+  padding:30px; width:100%; max-width:480px;
+  border:1px solid var(--border);
+  animation:pop .3s ease;
+}
+@keyframes pop { from{transform:scale(.92);opacity:0} to{transform:scale(1);opacity:1} }
+.modal-title { font-size:1.1rem; font-weight:900; margin-bottom:16px; display:flex; align-items:center; gap:8px; }
+.modal-field { margin-bottom:14px; }
+.modal-field label { font-size:.82rem; font-weight:700; color:var(--text-muted); display:block; margin-bottom:5px; }
+.modal-inp {
+  width:100%; background:var(--input-bg); border:1px solid var(--border);
+  border-radius:10px; padding:10px 14px;
+  font-family:'Cairo'; font-size:.88rem; color:var(--text);
+  outline:none; transition:.2s;
+}
+.modal-inp:focus { border-color:var(--gold); }
+.modal-btns { display:flex; gap:10px; margin-top:20px; }
+.modal-btn {
+  flex:1; padding:12px; border-radius:12px; border:none;
+  font-family:'Cairo'; font-weight:700; font-size:.88rem;
+  cursor:pointer; transition:.2s;
+}
+.modal-btn.primary { background:var(--navy-mid); color:white; }
+.modal-btn.primary:hover { background:var(--navy-light); }
+.modal-btn.cancel-m { background:var(--input-bg); color:var(--text); border:1px solid var(--border); }
+
+/* ─── TOAST ─── */
+.toast-container { position:fixed; bottom:24px; left:24px; z-index:9998; display:flex; flex-direction:column; gap:8px; }
+.toast {
+  background:var(--card-bg); border:1px solid var(--border);
+  border-radius:14px; padding:14px 18px;
+  box-shadow:var(--shadow-lg);
+  display:flex; align-items:center; gap:12px;
+  font-size:.85rem; font-weight:700;
+  min-width:280px; max-width:360px;
+  animation:slideIn .3s ease;
+}
+@keyframes slideIn { from{transform:translateX(-20px);opacity:0} to{transform:translateX(0);opacity:1} }
+.toast.success { border-right:3px solid var(--success); }
+.toast.error { border-right:3px solid var(--danger); }
+.toast.info { border-right:3px solid var(--navy-mid); }
+.toast i.success { color:var(--success); }
+.toast i.error { color:var(--danger); }
+.toast i.info { color:var(--navy-mid); }
+
+/* ─── EXPORT BTNS ─── */
+.export-row { display:flex; gap:10px; flex-wrap:wrap; }
+.export-btn {
+  display:flex; align-items:center; gap:7px;
+  padding:9px 18px; border-radius:12px;
+  border:1px solid var(--border); background:var(--input-bg);
+  font-family:'Cairo'; font-weight:700; font-size:.82rem;
+  color:var(--text); cursor:pointer; transition:.2s;
+}
+.export-btn:hover { border-color:var(--gold); color:var(--gold); }
+.export-btn.excel { border-color:#27ae60; color:#27ae60; }
+.export-btn.excel:hover { background:rgba(39,174,96,.08); }
+
+/* ─── QUICK STATS ON LABS ─── */
+.section-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
+.section-header h3 { font-size:1rem; font-weight:900; }
+
+/* ─── RESP ─── */
+@media (max-width:1100px) {
+  .stats-grid { grid-template-columns:repeat(2,1fr); }
+  .charts-row { grid-template-columns:1fr; }
+}
+
+/* ══ MOBILE OVERLAY لإغلاق السايدبار بالضغط خارجه ══ */
+#sidebarBackdrop {
+  display:none; position:fixed; inset:0;
+  background:rgba(0,0,0,.55); z-index:199;
+  backdrop-filter:blur(2px);
+}
+#sidebarBackdrop.show { display:block; }
+
+/* ══ زر الهامبرغر ══ */
+.hamburger {
+  display:none; align-items:center; justify-content:center;
+  width:40px; height:40px; border-radius:10px;
+  background:var(--input-bg); border:1px solid var(--border);
+  cursor:pointer; color:var(--text); font-size:1.1rem;
+  transition:.2s; flex-shrink:0;
+}
+.hamburger:hover { border-color:var(--gold); color:var(--gold); }
+
+@media (max-width:1024px) {
+  /* السايدبار والمحتوى بيتحكم فيهم من فوق */
+
+  /* الـ topbar أصغر على الموبايل */
+  .topbar { padding:10px 14px; gap:8px; flex-wrap:nowrap; }
+  .page-subtitle { display:none; }
+  .topbar-actions { gap:6px; }
+
+  /* إخفاء كل أزرار الـ topbar على الموبايل — الناف بتتم من الـ bottom nav */
+  .topbar-actions .topbar-btn { display:none !important; }
+  .topbar-actions .live-badge { display:flex; }
+  .hamburger { display:none !important; }
+
+  /* الصفحات */
+  .page { padding:12px; }
+
+  /* الـ stats grid */
+  .stats-grid { grid-template-columns:1fr 1fr; gap:10px; }
+  .stat-card { padding:14px; gap:10px; }
+  .stat-val { font-size:1.5rem; }
+  .stat-icon { width:42px; height:42px; font-size:1.1rem; }
+
+  /* السكانر — عمود واحد على الموبايل */
+  .scanner-wrap {
+    grid-template-columns: 1fr !important;
+    gap: 14px;
+  }
+  /* الـ attend log يبقى أكبر على الموبايل */
+  .attend-log { max-height: 250px; }
+  /* section header على الموبايل */
+  .section-header { flex-direction: column; align-items: flex-start; gap: 10px; }
+  .section-header > div { display: flex; gap: 8px; flex-wrap: wrap; }
+
+  /* فيديو السكانر — أكبر على الموبايل */
+  #qr-video-wrap { max-width:100%; aspect-ratio:1; }
+
+  /* سجل الحضور على الموبايل — fix التداخل */
+  .attend-item { gap:8px; padding:10px 12px; flex-wrap:nowrap; }
+  .attend-icon { width:32px; height:32px; font-size:.85rem; }
+  .attend-name { font-size:.82rem; }
+  .attend-meta { font-size:.7rem; }
+  .attend-badge { font-size:.65rem; padding:2px 7px; }
+  .attend-time { font-size:.65rem; max-width:60px; overflow:hidden; text-overflow:ellipsis; }
+  .attend-stats { gap:6px; }
+  .attend-stat-val { font-size:1.3rem; }
+  .attend-stat-lbl { font-size:.65rem; }
+  .attend-log { max-height:300px; }
+
+  /* الجداول — scroll أفقي */
+  .table-card { overflow-x:auto; }
+  table { min-width:600px; }
+
+  /* المعامل grid */
+  .labs-grid { grid-template-columns:1fr; }
+
+  /* الإعدادات */
+  .settings-grid { grid-template-columns:1fr; }
+
+  /* الرسوم البيانية */
+  .charts-row { grid-template-columns:1fr; }
+  .chart-wrap { height:180px !important; }
+
+  /* التقارير */
+  .report-grid { grid-template-columns:1fr 1fr; }
+
+  /* الـ toast */
+  .toast-container { left:12px; right:12px; bottom:12px; }
+  .toast { min-width:unset; max-width:100%; }
+
+  /* الـ page title */
+  .page-title { font-size:1rem; }
+  .topbar-btn.qr-topbar-btn { font-size:.78rem; padding:7px 10px; }
+}
+
+/* ─── EMPTY STATE ─── */
+.empty-state {
+  text-align:center; padding:50px 20px; color:var(--text-muted);
+}
+.empty-state i { font-size:3rem; margin-bottom:14px; opacity:.3; }
+.empty-state p { font-size:.88rem; font-weight:700; }
+
+/* ─── ATTENDANCE / QR SCANNER ─── */
+.scanner-wrap {
+  display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-bottom:24px;
+}
+.scanner-card {
+  background:var(--card-bg); border-radius:18px;
+  padding:24px; border:1px solid var(--border);
+  box-shadow:var(--shadow);
+}
+.scanner-card h4 { font-size:1rem; font-weight:900; margin-bottom:16px; display:flex; align-items:center; gap:8px; }
+.scanner-card h4 i { color:var(--gold); }
+#qr-video-wrap {
+  position:relative; background:#000; border-radius:14px; overflow:hidden;
+  aspect-ratio:1; max-width:320px; margin:0 auto 16px;
+  border:3px solid var(--navy-mid);
+}
+#qr-video-wrap video { width:100%; height:100%; object-fit:cover; display:block; }
+.scanner-overlay {
+  position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none;
+}
+.scanner-frame {
+  width:60%; height:60%; border:3px solid var(--gold);
+  border-radius:8px; box-shadow:0 0 0 9999px rgba(0,0,0,0.4);
+  animation: scanPulse 1.5s ease-in-out infinite;
+}
+@keyframes scanPulse { 0%,100%{border-color:var(--gold);} 50%{border-color:#34d399;} }
+.scan-line {
+  position:absolute; width:60%; height:2px; background:linear-gradient(90deg,transparent,var(--gold),transparent);
+  animation: scanLine 2s linear infinite;
+}
+@keyframes scanLine { 0%{top:20%} 100%{top:80%} }
+.scanner-btns { display:flex; gap:10px; margin-bottom:14px; }
+.scan-btn {
+  flex:1; padding:11px; border-radius:12px; border:none; cursor:pointer;
+  font-family:'Cairo'; font-size:.88rem; font-weight:900; display:flex; align-items:center; justify-content:center; gap:7px;
+  transition:.2s;
+}
+.scan-btn.start { background:linear-gradient(135deg,var(--navy-mid),var(--navy-light)); color:white; }
+.scan-btn.stop  { background:linear-gradient(135deg,var(--danger),#f87171); color:white; }
+.scan-btn.manual { background:var(--input-bg); border:1px solid var(--border); color:var(--text); }
+#scanStatus {
+  padding:12px; border-radius:12px; text-align:center;
+  font-weight:800; font-size:.9rem; min-height:46px;
+  display:flex; align-items:center; justify-content:center; gap:8px;
+}
+.scan-idle { background:var(--input-bg); color:var(--text-muted); border:1px dashed var(--border); }
+.scan-success { background:rgba(13,158,110,.12); color:var(--success); border:1px solid rgba(13,158,110,.3); }
+.scan-error   { background:rgba(224,48,48,.1); color:var(--danger); border:1px solid rgba(224,48,48,.3); }
+.scan-warn    { background:rgba(224,128,32,.1); color:var(--warning); border:1px solid rgba(224,128,32,.3); }
+.manual-inp-wrap { display:flex; gap:8px; margin-top:12px; }
+.manual-inp-wrap input { flex:1; }
+.attend-log { max-height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
+.attend-item {
+  background:var(--input-bg); border:1px solid var(--border); border-radius:12px;
+  padding:12px 14px; display:flex; align-items:center; gap:12px; min-width:0;
+}
+.attend-item.present { border-right:4px solid var(--success); }
+.attend-item.absent  { border-right:4px solid var(--danger); }
+.attend-icon { width:38px; height:38px; border-radius:10px; display:flex; align-items:center; justify-content:center; font-size:1rem; flex-shrink:0; }
+.ai-green { background:rgba(13,158,110,.1); color:var(--success); }
+.ai-red   { background:rgba(224,48,48,.1); color:var(--danger); }
+.attend-info { flex:1; min-width:0; overflow:hidden; }
+.attend-name { font-weight:800; font-size:.9rem; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.attend-meta { font-size:.74rem; color:var(--text-muted); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.attend-time { font-size:.72rem; color:var(--text-muted); margin-right:auto; white-space:nowrap; flex-shrink:0; }
+.attend-badge { padding:3px 10px; border-radius:20px; font-size:.7rem; font-weight:900; flex-shrink:0; white-space:nowrap; }
+.ab-present { background:rgba(13,158,110,.12); color:var(--success); }
+.ab-absent  { background:rgba(224,48,48,.1); color:var(--danger); }
+.attend-stats { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:14px; }
+.attend-stat-card { background:var(--input-bg); border:1px solid var(--border); border-radius:12px; padding:12px; text-align:center; }
+.attend-stat-val { font-size:1.6rem; font-weight:900; }
+.attend-stat-lbl { font-size:.7rem; color:var(--text-muted); font-weight:700; margin-top:2px; }
+#scannerCanvas { display:none; }
+
+/* ─── PROFILE / REPORTS ─── */
+.report-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; margin-bottom:20px; }
+.report-card {
+  background:var(--card-bg); border:1px solid var(--border);
+  border-radius:16px; padding:20px; text-align:center;
+  box-shadow:var(--shadow); cursor:pointer; transition:.2s;
+}
+.report-card:hover { box-shadow:var(--shadow-lg); border-color:var(--gold); }
+.report-card i { font-size:2rem; color:var(--gold); margin-bottom:10px; }
+.report-card h4 { font-size:.9rem; font-weight:900; margin-bottom:5px; }
+.report-card p { font-size:.75rem; color:var(--text-muted); }
+
+/* ─── NEW BOOKING ALERT ─── */
+.new-booking-alert {
+  position:fixed; top:80px; left:50%; transform:translateX(-50%) translateY(-20px);
+  background:linear-gradient(135deg,#0d9e6e,#27ae60);
+  color:white; border-radius:16px; padding:14px 24px;
+  display:flex; align-items:center; gap:12px;
+  box-shadow:0 8px 30px rgba(13,158,110,0.5);
+  z-index:9999; opacity:0; transition:all 0.4s cubic-bezier(0.34,1.56,0.64,1);
+  max-width:480px; width:90%;
+  pointer-events:none;
+}
+.new-booking-alert.show { opacity:1; transform:translateX(-50%) translateY(0); }
+.alert-icon { font-size:1.8rem; flex-shrink:0; }
+.alert-content { flex:1; }
+.alert-title { font-weight:900; font-size:.95rem; }
+.alert-detail { font-size:.8rem; opacity:.9; margin-top:2px; }
+.alert-time { font-size:.72rem; opacity:.7; margin-top:3px; }
+
+/* ─── STATS LIVE INDICATOR ─── */
+.stat-card.new-entry { animation:newEntryPulse 1s ease; }
+@keyframes newEntryPulse {
+  0%,100%{box-shadow:var(--shadow);}
+  50%{box-shadow:0 0 0 6px rgba(13,158,110,0.3),var(--shadow-lg);}
+}
+
+/* ─── QUICK SEARCH BAR ─── */
+.quick-search-bar {
+  display:flex; align-items:center; gap:10px;
+  background:var(--input-bg); border:1px solid var(--border);
+  border-radius:14px; padding:10px 16px; margin-bottom:20px;
+}
+.quick-search-bar i { color:var(--text-muted); }
+.quick-search-bar input {
+  flex:1; border:none; background:transparent;
+  font-family:'Cairo'; font-size:.9rem; color:var(--text); outline:none;
+}
+.quick-filter-btns { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:16px; }
+.qf-btn {
+  padding:6px 14px; border-radius:20px; border:1px solid var(--border);
+  background:var(--input-bg); cursor:pointer; font-family:'Cairo';
+  font-size:.78rem; font-weight:700; color:var(--text-muted); transition:.2s;
+}
+.qf-btn:hover,.qf-btn.active { background:var(--navy-mid); color:white; border-color:var(--navy-mid); }
+
+/* ─── STUDENT DETAIL MODAL ─── */
+.student-detail { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:14px; }
+.sd-row { background:var(--input-bg); border-radius:10px; padding:10px; border:1px solid var(--border); }
+.sd-label { font-size:.68rem; color:var(--text-muted); font-weight:700; text-transform:uppercase; letter-spacing:.5px; }
+.sd-value { font-size:.9rem; font-weight:800; color:var(--text); margin-top:3px; }
+
+/* ─── LAB CAPACITY WARNINGS ─── */
+.capacity-warning-bar {
+  background:linear-gradient(135deg,rgba(224,128,32,.1),rgba(224,48,48,.05));
+  border:1px solid rgba(224,128,32,.3); border-right:4px solid var(--warning);
+  border-radius:12px; padding:12px 16px; margin-bottom:12px;
+  display:flex; align-items:center; gap:10px; font-size:.85rem;
+}
+.capacity-warning-bar.danger { border-right-color:var(--danger); border-color:rgba(224,48,48,.3); background:rgba(224,48,48,.05); }
+
+/* scrollbar */
+::-webkit-scrollbar { width:5px; }
+::-webkit-scrollbar-track { background:transparent; }
+::-webkit-scrollbar-thumb { background:var(--border); border-radius:10px; }
+
+/* ─── FORCE PASS INPUTS ─── */
+#forceNewPass::placeholder,
+#forceConfirmPass::placeholder { color:var(--text-muted); }
+#forceNewPass, #forceConfirmPass { display:block; }
+
+
+/* ═══ MOBILE SAFETY ═══ */
+@media (max-width: 1024px) {
+  html {
+    overflow-x: hidden;
+  }
+  body {
+    overflow-x: hidden;
+    width: 100%;
+  }
+  .main-content {
+    margin-right: 0 !important;
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box;
+  }
+  .page {
+    width: 100% !important;
+    box-sizing: border-box;
+    padding: 14px !important;
+  }
+  .topbar {
+    width: 100% !important;
+    box-sizing: border-box;
+    justify-content: space-between;
+    padding: 10px 14px !important;
+  }
+  #pageTitle {
+    font-size: 0.95rem;
+  }
+  .topbar-actions > *:not(.live-badge) {
+    display: none !important;
+  }
+  .topbar-actions .live-badge {
+    display: flex !important;
+  }
+  /* كل الكاردات والـ containers تأخد 100% */
+  .scanner-card,
+  .table-card,
+  .chart-card,
+  .stat-card,
+  .settings-card {
+    width: 100%;
+    box-sizing: border-box;
+  }
+}
+
+/* ════ ATTENDANCE PAGE MOBILE FIX ════ */
+@media (max-width: 1024px) {
+  .scanner-wrap {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 16px !important;
+    width: 100% !important;
+  }
+  .scanner-card {
+    width: 100% !important;
+    box-sizing: border-box !important;
+    padding: 16px !important;
+  }
+  #qr-video-wrap {
+    width: 100% !important;
+    max-width: 100% !important;
+    aspect-ratio: 1 / 1;
+    margin: 0 auto 14px !important;
+  }
+  .scanner-btns {
+    width: 100%;
+  }
+  .scan-btn {
+    width: 100%;
+    padding: 14px;
+    font-size: 1rem;
+  }
+  #scanStatus {
+    width: 100%;
+    box-sizing: border-box;
+    font-size: .88rem;
+    text-align: center;
+  }
+  .manual-inp-wrap {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .manual-inp-wrap input {
+    width: 100% !important;
+    font-size: .95rem;
+    padding: 12px 14px;
+  }
+  .manual-inp-wrap button {
+    width: 100% !important;
+    padding: 12px;
+  }
+  .attend-log {
+    max-height: 300px;
+  }
+  .attend-stats {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .section-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .section-header > div {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .section-header > div .topbar-btn {
+    display: flex !important;
+    flex: 1;
+    justify-content: center;
+    font-size: .8rem;
+    padding: 8px;
+  }
+}
+</style>
+</head>
+<body>
+
+<!-- ═══════════════════════════════════════ LOGIN ═══════════════════════════════════════ -->
+<div id="loginScreen">
+  <div class="login-box">
+    <div class="login-logo" style="padding:0; overflow:hidden; width:90px; height:90px; background:white; border-radius:50%; box-shadow:0 0 0 3px rgba(201,168,76,.6); margin:0 auto 20px;">
+      <img src="data:image/png;base64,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Y9raiOHkT3zh5PT3LO2q3LqdZXO/QPtVJSR2+1UNYOBdzMs8JfLG/P5D2ub7+nVfM20UkmyF026OoW+t3OodVT3I0fs+K6obMSIufQeyG45fX9SkNBbXw6S1NrG7011E0Ooy1zKb1fh6qfjC72uR5AukJAw3HZUyeHyStvfTfbT8k6jWzx5W179fwQVFujdJtn9Ja5NjtwZd7vFSXGEF3CCF874vEb+cCxvfpk/YvV+6l4ZtNq7XDLPQhtnuk1HbouT+NRCyZkXN31+07t09lZ9NtO2PYaPa+W+B8kTPi7k2lLeMgqfHa8R8yehwMcuvv6r0ftU07FSbYsvYa+VhEtyNLnlI6fxnP8Pn5nIxy6e9et4e/wDt192/71Fq1vl5mLYtw7pXbUak1tUDSldV2mCWWnZaK19RFlkIk4SuIBa/LuoHkQvnZLcu57g3KuoLpabSI6ahpqxtXbqh00LXTN5eA/kPZlb2cM9CHDyyZSh0Deztxf8AR931NQ1brpTPpoKqmszKUU7XR8Muja/4w+eSQfJee2W2I0VqKW6Q3SGaKayUVtlgipPB5S07GsM5IcQS7BOCMjPcrGToZJrjw36fkySq5ovhxIfZ7dC9a/1BNTVFqssFvaJ/FpmVh9foXxycWtnhfguDh5sGAeh65AldL6w1Dqi362htdos5uGn73NbKCOoe5sUzY3AcpCASDxz2HfCw9IbUXO2bi0esb7q5t6qKCGeGB4traeoqBJkA1MjXESlrXYHst7D3LZtvNFu0nV6qndcm1gv16nujQIPD8ASf0fyjyx7+mfcEqOgm3Hpbfnr5CEarspdTVdt9c6x1pthdNZO05ZWzCCR9ogjke81Doy8PY8Hq3JaA3B81k7HbiVu401xr4bNSUNoo4KWITsJ8SWqfE188Yz04sccZ8wWlbHs/o123+gbfpZ1yFyNI6V3rAg8Hnzkc/wCTydjHLHfyX5tToz+AunKm0fCDa8z3Cet8UQeFjxXA8ccnZxjGc9fcF5UnR9vKuOm+379T2EKl4XfDXvNuREUhSEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREB//9k=" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" alt="شعار الجامعة">
+    </div>
+    <div class="login-title">لوحة الإدارة</div>
+    <div class="login-sub">نظام حجز المعامل — كلية الهندسة</div>
+    <input type="text" class="login-inp" id="loginUser" placeholder="اسم المستخدم" onkeydown="if(event.key==='Enter')document.getElementById('loginPass').focus()">
+    <input type="password" class="login-inp" id="loginPass" placeholder="كلمة المرور" onkeydown="if(event.key==='Enter')doLogin()">
+    <div class="login-error" id="loginErr">❌ اسم المستخدم أو كلمة المرور خاطئة</div>
+    <button class="login-btn" onclick="doLogin()"><i class="fas fa-sign-in-alt"></i> دخول</button>
+    <div style="margin-top:14px;text-align:center;">
+      <button onclick="clearLoginCache()" style="background:transparent;border:1px solid rgba(255,255,255,.25);color:rgba(255,255,255,.5);border-radius:8px;padding:6px 14px;font-family:Cairo;font-size:.75rem;cursor:pointer;">
+        <i class="fas fa-sync"></i> مسح الكاش ومحاولة مجدداً
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ FORCE CHANGE PASSWORD MODAL ═══════════ -->
+<div id="forcePassScreen" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.85); backdrop-filter:blur(10px); z-index:10000; align-items:center; justify-content:center;">
+  <div style="background:var(--card-bg); border-radius:24px; padding:40px; width:100%; max-width:400px; text-align:center; border:2px solid var(--gold); box-shadow:0 30px 80px rgba(0,0,0,0.5); animation:pop .3s ease;">
+    <div style="font-size:3.5rem; margin-bottom:12px;">🔐</div>
+    <div style="font-size:1.3rem; font-weight:900; color:var(--text); margin-bottom:6px;">تغيير كلمة المرور</div>
+    <div style="font-size:.85rem; color:var(--text-muted); margin-bottom:24px; line-height:1.6;">أهلاً <b id="welcomeUserName" style="color:var(--gold)"></b>!<br>يجب عليك تغيير كلمة المرور قبل المتابعة.</div>
+    <input type="password" id="forceNewPass" placeholder="كلمة المرور الجديدة" style="margin-bottom:10px;width:100%;background:var(--input-bg);border:2px solid var(--border);border-radius:12px;padding:13px 16px;color:var(--text);font-family:Cairo,sans-serif;font-size:.9rem;outline:none;transition:.3s;" onfocus="this.style.borderColor='var(--gold)'" onblur="this.style.borderColor='var(--border)'">
+    <input type="password" id="forceConfirmPass" placeholder="تأكيد كلمة المرور الجديدة" style="width:100%;background:var(--input-bg);border:2px solid var(--border);border-radius:12px;padding:13px 16px;color:var(--text);font-family:Cairo,sans-serif;font-size:.9rem;outline:none;transition:.3s;" onfocus="this.style.borderColor='var(--gold)'" onblur="this.style.borderColor='var(--border)'" onkeydown="if(event.key==='Enter')doForceChangePass()">
+    <div id="forcePassErr" style="color:#ff8080; font-size:.8rem; margin:5px 0 10px; display:none;"></div>
+    <button onclick="doForceChangePass()" style="width:100%; background:linear-gradient(135deg,var(--gold),#a07030); border:none; color:white; border-radius:12px; padding:13px; font-family:'Cairo'; font-weight:900; font-size:.95rem; cursor:pointer; margin-top:8px;">
+      <i class="fas fa-key"></i> حفظ كلمة المرور الجديدة
+    </button>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════ SIDEBAR ═══════════════════════════════════════ -->
+<div class="sidebar" id="sidebar">
+  <div class="sidebar-logo">
+    <div class="logo-icon" style="padding:0; overflow:hidden; background:white;">
+      <img src="data:image/png;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAD7AMkDASIAAhEBAxEB/8QAHAABAAIDAQEBAAAAAAAAAAAAAAUHBAYIAwIB/8QATBAAAQMDAwICBAkGCA8BAAAAAQACAwQFEQYHEiExE0EIFCJRFSMyOEJhcXWRUmJ0gbGzFhcYJENzobIlJigzN0VGVWOCg5KitNLB/8QAGgEBAQADAQEAAAAAAAAAAAAAAAQCAwUBBv/EADIRAAIBAgQDBQgCAwEAAAAAAAABAgMRBBIhMUFRYRNxkaHBIjJygbHR4fAFUmKCwvH/2gAMAwEAAhEDEQA/AOvUREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBEWBeb1Z7LB494u1BbYsZ51dQyIfi4hepNuyPG0tzPReUNTTzUbKyKeOSmfGJWytcCxzCMhwPYjHXKjtP6l07qGPnYb9a7o3Gf5nVxzYH/KSlna4uiWREXh6EREAREQBERAEREAREQBERAEREAREQBERAFF6o1BZ9MWOovV9r4aGhp25klkPn5NaB1c4+TQCT5LOrqqmoaKetrJ46emp43SyyyHDWMaMlxPkAASuZrTQ3P0i9wZbxdfWKTb6yzGOlp2uLHVLvd7w9w6ud3Y0ho6kuVFCip3lN2it/suporVXC0Yq8nsZ0mvd1t4ayeh21oDprTjHmOS71J4SPx+fg4P5sYLh0y4ZU1YfRl0qJXV+r75eNSXGXrNI6UwsefeepkP2l6u+20NHbaCC32+lhpKSnYI4YYWBjGNHYADoAv2vqY6OjkqZSAyMZOTjzwO/14WU8a4J9l7MfP5swjhVJ3qe0/LwPmmoaWmtcVsgjLKWKAQMZyJwwN4gZPXt5qltQ+jJoaqDZ9PV930/WR9YZI5zOxjvIkPPPp9TwrXtN4r7jbmXGC1sNM8uAaKj41wa4ty1pbxOcZHtdRg+eFK09VBUUraqKUGFwzyPTHXBBB7EHoQeoPRS4fGte1Sk1fXv8dzfVw8Zq01sc41F/wB5NlJmO1ODrbSDHBrq1ri6aBvbq8+0w/1nJp6AOGVemgdZWDXFgjvWnqwVFOTxljcOMsD/AMiRv0Xf2EdQSDlTs0cc8L4Zo2SRSNLXse0Frge4IPcLmjcfTFx2L1nFuRoWJx0zVSCK7WvkeEYcfkj3MJPsH6DsD5LuKui4Yr2bWnw5P8k0s+H1TvHzX4OmkUdpq9W7UVgor5aZxPQ1sLZoX4wcHyI8iDkEeRBCkVE007MrTTV0ERF4ehERAEREAREQBERAEREAREQBERAUd6Xuoa2DSdq0RaCTcdT1jacMa7DnRtc32cjtye6Nv1jkFae3+maHR2jrZpu3tHhUUAY54GDLIer5D9bnEn9apnXrTefTN0bbZjzprfbvHDD2a9rKiUO+0uEf4BdAVE0VPBJPO8RxRtL3uPZrQMklV4h9nRhDpmf73IlorPVnP5ENWVslXqQWXNRBDFEJZXR8muk5A49sfJaMEEggl2B2Bz8T2xsl3ZDTVtbC2mYKh5dUOlHNxIj6ScgR7Mh9+Q0r8mFdPd4KqV8tvpatngcY8eKS3LmcyQQwHL+g654jOTga/WwWouudfUUUddQxVbYYBK8yy1UjWM9jk/JEbXBxPX2uv0ejvnKtSybkr68dNLX8Nv8A1nSjG9rEudSTB/gOqaHweXA3P+iz/V5z9XLlw88/RX1JZIZLjJSzXKvf65F6wyVswbiRhaHkMA8PqHM7tPZx88rT7xqHUltPrZs9k9Wzk05pcDHn7We+PP6v1LPsb7HW0lqvlBSx0lumqjHUNYfDlo5Cx44B7MExlxae449D0b0bHDHQrzdOWrXO602v3a77rd9Nroygs23d+/g3K3UxtFXS26CaaWifA4MbNIXujcziOhPXBBPTsOPTGVlX210F8s1ZZ7pAJ6KthdBPGfpMcMH7D7j5FQdZPPba+e4NmfVUVuYIZGzOyWGRzC/DgMkMaGE8s9HO6jC2C2VkVwt8NbCCI5m8m5Xaw1WKk6cdGtl0206XJZxbV2UN6K1fXab1Lqzaa7TmSWz1L6iiLuhdGXcXkDyBzE8D/iOXQS57v5Nk9NyxyU7Qxt6tP85x9P4mdg/tp4/wXQi6uM1mp/2Sfz4keF0i4f1bQREUhSEREAREQBERAEREAREQBERAEREBz9dfnv2n7nd/68yvLUMc8tlqm0sPjz8Q5keQOZBBx1IHl5kZ94VG3TH8t+04/wBzn9xMugVTjo54Qjzj9ybCu0pv/J+hrc1ab7a4rY4Ppaypkc2dgOJaZjHZ54+i7HDB8i9pGQFCXFtT8GVMIii9btFc2SWCJvQxGJoD2N8hgg48sOHUhbPPRU9VqSR8zHNkjpI/Alje5jxl7+YBGOnRmR9ijprRWi+SR092dHM6Ns8E80DXv5D2JB7JYC3HhZBznv3AI+dr0JzWur2v0XfbW+q4PbQ6UJpPQ0LXGsKGutYhYWjLcANOeQ+z9akdvbfW23R1HR1EUYrrrcTNT087SAGCPBc8Y+ThpOPMEDuVMBrHXrwTadOfDQl4iT1L2Ae/LxOXysdeOOf1Y9pSkdruD77C2pu4fM1jqiWaClax4OCyNvtl4DcOlwMfRJ6kknl0MFUliHXnLM/d0VrX33e/ThuyidaOTIlbiZVpmp7FSzW2qmLjTuBhcfalqWyEkHA+U8uDwQOp4581J2aCWnt7WztDJXySTPYDkMMj3PLc+eOWM+eFDCOOj1vSwx0tRI+SjeTUyPdIXAvHIEnPEN4t6dAfE6DutlX0OFV7r+un7++JFP6nPm5nzzNAfdTf71Yug1z7uZ88vQH3U3+9WLoJdfFe7T+H1ZDh/en3+iCIikKgiIgCIiAIiIAiIgCIiAIiIAiIgOf7oM+m/afLFmd+v4iZdAKgbp8960/crv3Eyv5V4ran8K9SbDbz+J+hg3i2x3GDiZHQzNB8OZnym57gjs5p82nofwUVJpt8Vsgjjr6urmpBmJssvhsf+Uw8ADxcOnXkB06HGFsaLm1MNTqNtrUrU2tjW7td6Cmsb447S+Xh7LqB9OW4wM4wGkEe4jIJIwfNe1mtFRHCas11bR1FT7ckTXMkEY68Y8yNccNB94Gc4ABwp4EgYBKLBYa8803e22lrep7n0sjFoqJlM98rpZqiokAD5pSC4gZwAAAAOp6AAdz3KykRURioqyMG7nPu5nzytv8A7qH96sXQS5+3M+eVt8ffawP/ACrF0CrcV7tP4fVkuG96ff6IIiKQqCIiAIiIAiIgCIiAIiIAiIgCItK3I3BptFXbTtuqLRXV7r7VGmjkp8cYSHRty/Pl8Znp+SVlCEpvLHcxlJRV2VrdPnvWn7ld+4mV/qgLkD/LftRPb4Gd+4mV/qnFbU/hXqaMNvP4n6FE0e5nibnt0v8ADOriRqyam5utdMKNzQzj6n4gdy4AjmHY54PUea3y77mW+37kxaEbp/UNdXP8AyVNHSCWngZM7i18jg7LGDPVxGAoa87DaBu19rLzVC8tqqyrfWS+DcHsaJXnJc0DsvAej5t+2odUNm1G2ZzeLpPheTkR7ie+Fsk8LKz125cfEwUcQr7b+Rk6y3ssGltaVml62xagqZqOSnjnqaanY6BhmDSzk4vHHPLHUdSDjKi9Aa/vFFpfW15vNJftSm36xrLdS01vpRPNHAC3g0NGPZbk9T71ls9HvbtlY2rxfHyh7HkyXN7uRYct5Z74+tZNdsVoWruldcXy36CWuqpKucQXSSNniSOLnEAfWUzYVRyq/Dh+RlxF7uxiRb6W5tfb6S4aC1zaxX1kVFBPXWxsMRlkdxALnPH24GTgFW4qU0Hs1pmtpLfe7zQ3aiudFXGeOl/hA6tiY6KUmJ/IdDloa7HlywVda0Yjsk0qfzNtDtLXmc/7m/PI29+7B+2rXQCoDc0f5Ym3hA/1b1/GrVk6c3FoL3uffdBw26qiq7ND4stS9zTHIMsGGgdfpjv7ltxEJSjBpbR9Wa6ElGU0+MvRG7IiKIrCIiAIiIAiIgCIiAIiIAiIgCqzfW71Nnu2k6lu4VJpKjbVSSVkM7Xn4Qja6IuYOLT2byHXH+cVprm/00Z6Slu+39VcKZ1TRQ1lRJUwtAJliDqcvZ1x3bkKrBQU6yi+v0fMmxc8lJy7vqedo1HY9VemTarrp64xXCh+CZI/GjBA5NgmyOoB8wrbuW722ttuNVbq/V9BT1dJM+CeJzZMskY4tc04b3BBC5bs24+iLBvjRa00/pe4W2wU1G+I0MUUYlMjo3tLgOfH6Q+l5KMsmtNBu1Rrm9ao0pV3Zl8qp6i1ZiY51I6SSV2X5eMH22Z45+SfqXTqYHPZtOyiuV9znwxmROzV233bHZMW4GjZdIz6tjv9M6xU8ohlrQHcGvLmtA7Z+U5o7ealP4QWQaZGpnXOnZZjTCqFY93GPwiMh+T5EEfiuIbduJaaf0d7ntq6hrn3OsrW1LKkBvgNaJopCD15ZxGR28ws3Wu6Vtv+2uidHQUN0jZY/Vxc2ScRDVtjY1uAA7r1DiOQHf3rS/4qV7K+78OZtX8lG13bbzOoxvXtWf8AbW3/APbJ/wDKlbBrzSGr4LjTaavtNc5aemc+ZkQcCxpBAJyB5rnL+Mr0e84/iirif0aDP71Svot1lpuO5Ov6+xW51ttc9DzpaVzQDDGXnDcAkfgSsKmCjCnKeWStztzM4YuUpqN078rkz6G92tWndir5eLtVRUVBT32R08zmnizMFK0E4Ge5AVlfx17V9P8AHS39fzZP/lcl6Q3Dtlq2B1Ft9Nb6+Svu1d6zDUMa3wWNxT9HEu5Z+Jd2B7j9Wx6N19stbNK2ygvm2NRcrtT07WVdW2GP42Qd3ZMgP9gVNfA56kpyTd3wtsaKWMyxjBNbcblp7ndPTE28+7f/ANq1+7V/O33G/Qx+2BabQ7hW3cn0otDXu12+uoYaaB1K9lWGci4NqH5HEkYw8Lctq/nb7jfoY/bAtdSDhTyyWqh/0bISU5qUds/oX8iIuMdQIiIAiIgCIiAIiIAiIgCIiAKp/SC3Jv8AoCq01S6ftFDc6i8zTQiOp555tMQYG8SOpMhHX6lbC509MW4wWfUm212qWvfDRXGapkYzHJzY30ziG5IGcD3hVYKEaldRkrrX6Mmxc3Ck5J22+pt+22sN37vq+loNW7eUtms8jJDNWMJywhhLR1ee7gB2Wn129e5tVq/VVp0xoi13Wm0/XVEE0o8TkyKOWRjXv9sdSIyenuK3Lbnf3SWu9X02mbTab9T1dSyR7JKqKERgMYXnJbK49gfJUdZbTry67k7tO0PqOls8dNcqx1zbOcesRePUYaPi39Rh/u791bSorNLtYKNkt7238SWrVajHs5t3b2tfYti3byXup9Hi57lPtNrFwpK5tMymAf4JaZoo8n2uWcSE9/ILWDvtuhSx2Ctu+h7RRWy9zRMo6p3iFsrXlvVvtn6LgeoWs2Qj+QzfyMYN3j/9umUhpfaXdPV+ldGXCr1bZJ7FRx01ZbqOZ8jXQRYaQ32YflcQB1cft81tVGhDNnStma1vyWxr7WtJRyt3snpbnxLi1DuJc7b6Qti22ioKF9uuNE6okqXB3jNIZUOwMHGMwt8vMrTN2d39zNDaiqIHaJtnwPLWuprbWT881OOo+S/vj6gvnWzmn04dGnI62h3T/pVq9fTQP+AtHjyN7H9xT0qdNVKcXG+Zfc31JzcJtStZ/Y2N+v8AXto2Z1DrDVek6O0Xq21IZTUT+RjlhJhAecPJ7ySDuPk/jW9z3+3Ttun7ff7hoOz09puLg2jqX+JwmJBcMASZ7Ansrc9J7/QXqn+pi/fxrlbXdo15RbO6Pul91JSVmmamSP4LoGE+JTExvILvix9EOHynd/w2YKnSqrNKK1fXlwNWLqVKbtFvRdOfE6k1huFcrLvtpfQFPb6GShvFL401Q8O8VhzN0bg4x8UO48ytN2r+dtuN+hj9sChfSL1LQaO9JbRmprlFUTUtBavEljpw0yOBfUtHEOIHdw7kLb9kdbba613Fvdz0rpy70GoKmjM1fV1hbxmjD424AbM8A54dmjt39+t0nToZ1HRx1fW5tVRTq5XLVS8rF0oiLlnQCIiAIiIAiIgCIiAIiIAiIgC0ndLVk+l6nScMFBTVbb1f6e1ymbPxTJc5e3H0unn0W7LTt1NGVGsbfZ/ULq213GzXWG6Uc8lP40Zkjzhr2cmktPLyIPQLZRy51n2NdVScHl3NPduncIdltQ6/bZLcKy1XOSiip2lwY9raiOHkT3zh5PT3LO2q3LqdZXO/QPtVJSR2+1UNYOBdzMs8JfLG/P5D2ub7+nVfM20UkmyF026OoW+t3OodVT3I0fs+K6obMSIufQeyG45fX9SkNBbXw6S1NrG7011E0Ooy1zKb1fh6qfjC72uR5AukJAw3HZUyeHyStvfTfbT8k6jWzx5W179fwQVFujdJtn9Ja5NjtwZd7vFSXGEF3CCF874vEb+cCxvfpk/YvV+6l4ZtNq7XDLPQhtnuk1HbouT+NRCyZkXN31+07t09lZ9NtO2PYaPa+W+B8kTPi7k2lLeMgqfHa8R8yehwMcuvv6r0ftU07FSbYsvYa+VhEtyNLnlI6fxnP8Pn5nIxy6e9et4e/wDt192/71Fq1vl5mLYtw7pXbUak1tUDSldV2mCWWnZaK19RFlkIk4SuIBa/LuoHkQvnZLcu57g3KuoLpabSI6ahpqxtXbqh00LXTN5eA/kPZlb2cM9CHDyyZSh0Deztxf8AR931NQ1brpTPpoKqmszKUU7XR8Muja/4w+eSQfJee2W2I0VqKW6Q3SGaKayUVtlgipPB5S07GsM5IcQS7BOCMjPcrGToZJrjw36fkySq5ovhxIfZ7dC9a/1BNTVFqssFvaJ/FpmVh9foXxycWtnhfguDh5sGAeh65AldL6w1Dqi362htdos5uGn73NbKCOoe5sUzY3AcpCASDxz2HfCw9IbUXO2bi0esb7q5t6qKCGeGB4traeoqBJkA1MjXESlrXYHst7D3LZtvNFu0nV6qndcm1gv16nujQIPD8ASf0fyjyx7+mfcEqOgm3Hpbfnr5CEarspdTVdt9c6x1pthdNZO05ZWzCCR9ogjke81Doy8PY8Hq3JaA3B81k7HbiVu401xr4bNSUNoo4KWITsJ8SWqfE188Yz04sccZ8wWlbHs/o123+gbfpZ1yFyNI6V3rAg8Hnzkc/wCTydjHLHfyX5tToz+AunKm0fCDa8z3Cet8UQeFjxXA8ccnZxjGc9fcF5UnR9vKuOm+379T2EKl4XfDXvNuREUhSEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREAREQBERAEREB//9k=" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" alt="شعار الجامعة">
+    </div>
+    <h2>نظام حجز المعامل</h2>
+    <p>كلية الهندسة — جامعة العاصمة</p>
+  </div>
+
+  <nav class="nav-menu">
+    <div class="nav-section-title">الرئيسية</div>
+    <div class="nav-item active" onclick="closeMobileSidebar();navigate('dashboard')">
+      <i class="fas fa-tachometer-alt"></i> لوحة التحكم
+    </div>
+
+    <div class="nav-section-title">إدارة الحجوزات</div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('bookings')">
+      <i class="fas fa-calendar-check"></i> الحجوزات
+      <span class="nav-badge" id="navBadgeConfirmed">0</span>
+    </div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('waitlist')">
+      <i class="fas fa-hourglass-half"></i> قائمة الانتظار
+      <span class="nav-badge" style="background:var(--waiting)" id="navBadgeWait">0</span>
+    </div>
+
+    <div class="nav-section-title">إدارة المعامل</div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('labs')">
+      <i class="fas fa-desktop"></i> المعامل
+    </div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('schedule')">
+      <i class="fas fa-clock"></i> الجدول الزمني
+    </div>
+
+    <div class="nav-section-title">التقارير</div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('attendance')">
+      <i class="fas fa-qrcode"></i> سكان الحضور
+      <span class="nav-badge gold" id="navBadgeAttend">0</span>
+    </div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('reports')">
+      <i class="fas fa-chart-bar"></i> التقارير والإحصاءات
+    </div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('notifications')">
+      <i class="fas fa-bell"></i> الإشعارات
+      <span class="nav-badge gold" id="navBadgeNotif">4</span>
+    </div>
+
+    <div class="nav-section-title">النظام</div>
+    <div class="nav-item" onclick="closeMobileSidebar();navigate('settings')">
+      <i class="fas fa-cog"></i> الإعدادات
+    </div>
+    <div class="nav-item" onclick="doLogout()" style="color:rgba(224,48,48,.8);">
+      <i class="fas fa-sign-out-alt"></i> تسجيل الخروج
+    </div>
+  </nav>
+
+  <div class="sidebar-footer">
+    <div class="admin-info">
+      <div class="admin-avatar">أ</div>
+      <div>
+        <div class="admin-name">مدير النظام</div>
+        <div class="admin-role">صلاحيات كاملة</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- ═══ MOBILE BOTTOM NAVIGATION ═══ -->
+<nav class="mobile-bottom-nav" id="mobileBottomNav">
+  <button class="mob-nav-item active" id="mobnav-dashboard" onclick="mobileNavigate('dashboard')">
+    <i class="fas fa-tachometer-alt"></i>
+    <span>الرئيسية</span>
+  </button>
+  <button class="mob-nav-item" id="mobnav-bookings" onclick="mobileNavigate('bookings')" style="position:relative">
+    <i class="fas fa-calendar-check"></i>
+    <span>الحجوزات</span>
+    <span class="mob-nav-badge" id="mobBadgeConfirmed" style="display:none">0</span>
+  </button>
+  <button class="mob-nav-item" id="mobnav-attendance" onclick="mobileNavigate('attendance')">
+    <i class="fas fa-qrcode"></i>
+    <span>الحضور</span>
+    <span class="mob-nav-badge gold" id="mobBadgeAttend" style="display:none">0</span>
+  </button>
+  <button class="mob-nav-item" id="mobnav-waitlist" onclick="mobileNavigate('waitlist')" style="position:relative">
+    <i class="fas fa-hourglass-half"></i>
+    <span>الانتظار</span>
+    <span class="mob-nav-badge" id="mobBadgeWait" style="display:none">0</span>
+  </button>
+  <button class="mob-nav-item" id="mobnav-reports" onclick="mobileNavigate('reports')">
+    <i class="fas fa-chart-bar"></i>
+    <span>تقارير</span>
+  </button>
+  <button class="mob-nav-item" id="mobnav-settings" onclick="mobileNavigate('settings')">
+    <i class="fas fa-cog"></i>
+    <span>إعدادات</span>
+  </button>
+</nav>
+
+<!-- ═══ SIDEBAR BACKDROP (موبايل) ═══ -->
+<div id="sidebarBackdrop" onclick="closeMobileSidebar()" ontouchstart="closeMobileSidebar()"></div>
+
+<!-- ═══════════════════════════════════════ MAIN ═══════════════════════════════════════ -->
+<div class="main-content" id="mainContent">
+
+  <!-- TOPBAR -->
+  <div class="topbar">
+    <div style="display:flex;align-items:center;gap:10px">
+      <!-- زر الهامبرغر — يظهر على الموبايل فقط -->
+      <button class="hamburger" onclick="toggleMobileSidebar()" aria-label="القائمة">
+        <i class="fas fa-bars"></i>
+      </button>
+      <div>
+        <div class="page-title" id="pageTitle">لوحة التحكم</div>
+        <div class="page-subtitle" id="pageSubtitle">نظرة عامة على الحجوزات والمعامل</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="live-badge"><div class="live-dot"></div> مباشر</div>
+      <a href="index.html" target="_blank" class="topbar-btn" style="text-decoration:none;"><i class="fas fa-users" style="color:var(--navy-mid)"></i> صفحة الطلاب</a>
+      <button class="topbar-btn theme-btn" onclick="toggleDark()"><i class="fas fa-moon" id="themeIco"></i> الوضع الليلي</button>
+      <button class="topbar-btn qr-topbar-btn" style="background:linear-gradient(135deg,var(--navy-mid),var(--navy-light));color:white;border-color:transparent;" onclick="mobileNavigate('attendance')"><i class="fas fa-qrcode"></i> سكان الحضور</button>
+      <button class="topbar-btn primary" onclick="openAddModal()"><i class="fas fa-plus"></i> حجز جديد</button>
+      <button class="topbar-btn" onclick="exportExcel()"><i class="fas fa-file-excel" style="color:#27ae60"></i> تصدير Excel</button>
+    </div>
+  </div>
+
+  <!-- ─── DASHBOARD PAGE ─── -->
+  <div class="page active" id="page-dashboard">
+
+    <!-- Quick Scan Banner -->
+    <div onclick="goToAttendance()" style="background:linear-gradient(135deg,var(--navy-mid),var(--navy-light));border-radius:18px;padding:18px 24px;margin-bottom:20px;display:flex;align-items:center;gap:18px;cursor:pointer;box-shadow:0 6px 24px rgba(0,48,128,0.25);transition:.2s;" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform=''">
+      <div style="width:56px;height:56px;background:rgba(255,255,255,0.15);border-radius:16px;display:flex;align-items:center;justify-content:center;font-size:1.8rem;flex-shrink:0;">📷</div>
+      <div style="flex:1">
+        <div style="color:white;font-size:1.1rem;font-weight:900;margin-bottom:3px;">سكان حضور الطلاب بـ QR</div>
+        <div style="color:rgba(255,255,255,0.75);font-size:0.82rem;font-weight:700;">اضغط لتشغيل الكاميرا أو إدخال الكود يدوياً</div>
+      </div>
+      <button onclick="event.stopPropagation();goToAttendanceAndScan()" style="background:var(--gold);border:none;color:white;padding:10px 20px;border-radius:12px;font-family:'Cairo';font-weight:900;font-size:.9rem;cursor:pointer;display:flex;align-items:center;gap:6px;white-space:nowrap;">
+        <i class="fas fa-qrcode"></i> تشغيل السكانر
+      </button>
+    </div>
+
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-icon blue"><i class="fas fa-calendar-check"></i></div>
+        <div>
+          <div class="stat-val" id="sc-confirmed">0</div>
+          <div class="stat-lbl">حجوزات مؤكدة</div>
+          <div class="stat-change up"><i class="fas fa-arrow-up"></i> نشطة الآن</div>
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon orange"><i class="fas fa-hourglass-half"></i></div>
+        <div>
+          <div class="stat-val" id="sc-wait">0</div>
+          <div class="stat-lbl">في قائمة الانتظار</div>
+          <div class="stat-change" style="color:var(--waiting)"><i class="fas fa-clock"></i> بانتظار مقعد</div>
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon green"><i class="fas fa-flask"></i></div>
+        <div>
+          <div class="stat-val" id="sc-labs">8</div>
+          <div class="stat-lbl">معمل إجمالي</div>
+          <div class="stat-change up"><i class="fas fa-check-circle"></i> جميعها متاحة</div>
+        </div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon gold"><i class="fas fa-users"></i></div>
+        <div>
+          <div class="stat-val" id="sc-total">0</div>
+          <div class="stat-lbl">إجمالي الطلاب</div>
+          <div class="stat-change up"><i class="fas fa-user-graduate"></i> مسجلون</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="charts-row">
+      <div class="chart-card">
+        <div class="card-header">
+          <h3><i class="fas fa-chart-bar"></i> توزيع الحجوزات على المعامل</h3>
+        </div>
+        <div class="chart-wrap"><canvas id="labChart"></canvas></div>
+      </div>
+      <div class="chart-card">
+        <div class="card-header">
+          <h3><i class="fas fa-chart-pie"></i> نسبة الحالات</h3>
+        </div>
+        <div class="chart-wrap"><canvas id="statusChart"></canvas></div>
+      </div>
+    </div>
+
+    <div class="table-card">
+      <div class="table-toolbar">
+        <h3><i class="fas fa-history" style="color:var(--gold);margin-left:6px"></i> آخر الحجوزات</h3>
+        <div class="search-wrap">
+          <i class="fas fa-search"></i>
+          <input type="text" class="tbl-search" placeholder="ابحث عن طالب..." oninput="searchTable(this.value)">
+        </div>
+        <select class="filter-select" onchange="filterStatus(this.value)">
+          <option value="">كل الحالات</option>
+          <option value="Confirmed">مؤكد</option>
+          <option value="Waiting List">انتظار</option>
+        </select>
+        <select class="filter-select" onchange="filterByLabDashboard(this.value)" id="labFilterDash">
+          <option value="">كل المعامل</option>
+          <option>معمل الفيزياء العام</option>
+          <option>معمل الكيمياء الهندسي</option>
+          <option>معمل برمجة C++</option>
+          <option>معمل أساسيات الكهرباء</option>
+          <option>معمل إلكترونيات واتصالات</option>
+          <option>معمل آلات وقوى كهربائية</option>
+          <option>معمل ميكانيكا الآلات</option>
+          <option>معمل خرسانة ومواد</option>
+        </select>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>الاسم</th>
+              <th>الكود</th>
+              <th>المعمل</th>
+              <th>الجهاز</th>
+              <th>التاريخ</th>
+              <th>الوقت</th>
+              <th>رقم الموبايل</th>
+              <th>الحالة</th>
+              <th>إجراءات</th>
+            </tr>
+          </thead>
+          <tbody id="mainTableBody">
+            <tr><td colspan="10"><div class="empty-state"><i class="fas fa-inbox"></i><p>لا توجد حجوزات بعد</p></div></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pagination">
+        <div class="pagination-info" id="paginationInfo">عرض 0 من 0</div>
+        <div class="pagination-btns" id="paginationBtns"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─── BOOKINGS PAGE ─── -->
+  <div class="page" id="page-bookings">
+    <div class="section-header">
+      <h3><i class="fas fa-calendar-check" style="color:var(--success);margin-left:8px"></i> الحجوزات المؤكدة</h3>
+      <div class="export-row">
+        <button class="export-btn excel" onclick="exportExcel()"><i class="fas fa-file-excel"></i> تصدير Excel</button>
+        <button class="topbar-btn primary" onclick="openAddModal()"><i class="fas fa-plus"></i> حجز جديد</button>
+      </div>
+    </div>
+    <div class="table-card">
+      <div class="table-toolbar">
+        <h3>سجل الحجوزات المؤكدة</h3>
+        <div class="search-wrap">
+          <i class="fas fa-search"></i>
+          <input type="text" class="tbl-search" placeholder="بحث..." oninput="searchTable2(this.value,'Confirmed')">
+        </div>
+        <select class="filter-select" onchange="filterByLab(this.value,'Confirmed')">
+          <option value="">كل المعامل</option>
+          <option value="معمل الفيزياء العام">فيزياء</option>
+          <option value="معمل الكيمياء الهندسي">كيمياء</option>
+          <option value="معمل برمجة C++">برمجة</option>
+          <option value="معمل أساسيات الكهرباء">كهرباء</option>
+          <option value="معمل إلكترونيات واتصالات">إلكترونيات</option>
+          <option value="معمل آلات وقوى كهربائية">آلات</option>
+          <option value="معمل ميكانيكا الآلات">ميكانيكا</option>
+          <option value="معمل خرسانة ومواد">خرسانة</option>
+        </select>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>#</th><th>الاسم</th><th>الكود</th><th>المعمل</th><th>الجهاز</th><th>التاريخ</th><th>الوقت</th><th>موبايل</th><th>إجراءات</th></tr>
+          </thead>
+          <tbody id="confirmedTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─── WAITLIST PAGE ─── -->
+  <div class="page" id="page-waitlist">
+    <div class="section-header">
+      <h3><i class="fas fa-hourglass-half" style="color:var(--waiting);margin-left:8px"></i> قائمة الانتظار</h3>
+      <button class="topbar-btn primary" onclick="promoteAll()"><i class="fas fa-arrow-up"></i> ترقية الكل للمؤكد</button>
+    </div>
+    <div class="table-card">
+      <div class="table-toolbar"><h3>الطلاب في قائمة الانتظار</h3></div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>#</th><th>الاسم</th><th>الكود</th><th>المعمل</th><th>الجهاز</th><th>التاريخ</th><th>موبايل</th><th>إجراءات</th></tr>
+          </thead>
+          <tbody id="waitTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─── LABS PAGE ─── -->
+  <div class="page" id="page-labs">
+    <div class="section-header">
+      <h3><i class="fas fa-flask" style="color:var(--gold);margin-left:8px"></i> إدارة المعامل</h3>
+      <div>
+        <button class="topbar-btn" onclick="resetAllLabs()"><i class="fas fa-redo"></i> تصفير المعامل</button>
+      </div>
+    </div>
+    <div class="labs-grid" id="labsGrid"></div>
+  </div>
+
+  <!-- ─── SCHEDULE PAGE ─── -->
+  <div class="page" id="page-schedule">
+    <div class="section-header">
+      <h3><i class="fas fa-clock" style="color:var(--navy-mid);margin-left:8px"></i> الجدول الزمني للمعامل</h3>
+    </div>
+    <div class="chart-card">
+      <div class="card-header"><h3><i class="fas fa-table"></i> جدول المعامل الأسبوعي</h3></div>
+      <div style="overflow-x:auto;">
+        <table id="scheduleTable">
+          <thead>
+            <tr>
+              <th>المعمل</th><th>الفرقة</th><th>القسم</th><th>الوقت</th><th>السعة</th><th>المحجوز</th><th>المتاح</th>
+            </tr>
+          </thead>
+          <tbody id="scheduleBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─── ATTENDANCE / QR SCANNER PAGE ─── -->
+  <div class="page" id="page-attendance">
+    <div class="section-header">
+      <h3><i class="fas fa-qrcode" style="color:var(--gold);margin-left:8px"></i> سكان حضور الطلاب بـ QR Code</h3>
+      <div>
+        <button class="topbar-btn" onclick="exportAttendanceExcel()"><i class="fas fa-file-excel" style="color:#27ae60"></i> تصدير الحضور</button>
+        <button class="topbar-btn danger" style="margin-right:8px" onclick="clearAttendance()"><i class="fas fa-trash"></i> مسح السجل</button>
+      </div>
+    </div>
+
+    <div class="attend-stats">
+      <div class="attend-stat-card">
+        <div class="attend-stat-val" id="att-present" style="color:var(--success)">0</div>
+        <div class="attend-stat-lbl">✅ حاضر</div>
+      </div>
+      <div class="attend-stat-card">
+        <div class="attend-stat-val" id="att-absent" style="color:var(--danger)">0</div>
+        <div class="attend-stat-lbl">❌ غائب</div>
+      </div>
+      <div class="attend-stat-card">
+        <div class="attend-stat-val" id="att-total" style="color:var(--navy-mid)">0</div>
+        <div class="attend-stat-lbl">📋 إجمالي المسجلين</div>
+      </div>
+    </div>
+
+    <div class="scanner-wrap">
+      <!-- LEFT: QR Scanner -->
+      <div class="scanner-card">
+        <h4><i class="fas fa-camera"></i> سكانر QR Code</h4>
+        <div id="qr-video-wrap">
+          <video id="qrVideo" playsinline></video>
+          <canvas id="scannerCanvas"></canvas>
+          <div class="scanner-overlay">
+            <div class="scanner-frame"></div>
+            <div class="scan-line"></div>
+          </div>
+        </div>
+        <div class="scanner-btns">
+          <button class="scan-btn start" id="btnStartScan" onclick="startScanner()">
+            <i class="fas fa-play"></i> تشغيل الكاميرا
+          </button>
+          <button class="scan-btn stop" id="btnStopScan" onclick="stopScanner()" style="display:none">
+            <i class="fas fa-stop"></i> إيقاف
+          </button>
+        </div>
+        <div id="scanStatus" class="scan-idle"><i class="fas fa-qrcode"></i> في انتظار المسح...</div>
+        
+        <!-- Manual Entry: Student ID -->
+        <div style="margin-top:14px">
+          <div style="font-size:.78rem;color:var(--text-muted);font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:5px;">
+            <i class="fas fa-keyboard"></i> إدخال يدوي (كود الطالب أو كود QR)
+          </div>
+          <div class="manual-inp-wrap">
+            <input type="text" class="tbl-search" id="manualStudentID" placeholder="كود الطالب (مثال: 2021001) أو كود QR القصير (مثال: 00Y4FT67)..." style="width:100%;padding:10px 14px" onkeydown="if(event.key==='Enter')smartManualEntry()">
+            <button class="scan-btn start" style="flex:0;padding:10px 16px;white-space:nowrap" onclick="smartManualEntry()"><i class="fas fa-check"></i> تسجيل</button>
+          </div>
+          <div style="font-size:.72rem;color:var(--text-muted);margin-top:5px;font-weight:600;">
+            💡 اكتب كود الطالب الرقمي — أو الكود القصير اللي تحت الـ QR مباشرة
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT: Attendance Log -->
+      <div class="scanner-card">
+        <h4><i class="fas fa-clipboard-list"></i> سجل الحضور</h4>
+        <div style="margin-bottom:10px;display:flex;gap:8px;align-items:center">
+          <select class="filter-select" onchange="filterAttendLog(this.value)" style="flex:1">
+            <option value="">كل المعامل</option>
+            <option>معمل الفيزياء العام</option>
+            <option>معمل الكيمياء الهندسي</option>
+            <option>معمل برمجة C++</option>
+            <option>معمل أساسيات الكهرباء</option>
+            <option>معمل إلكترونيات واتصالات</option>
+            <option>معمل آلات وقوى كهربائية</option>
+            <option>معمل ميكانيكا الآلات</option>
+            <option>معمل خرسانة ومواد</option>
+          </select>
+          <button class="scan-btn manual" style="flex:0;padding:8px 12px;font-size:.78rem" onclick="markAllPresent()"><i class="fas fa-users"></i> حضور الكل</button>
+        </div>
+        <div class="attend-log" id="attendLog">
+          <div style="text-align:center;padding:40px;color:var(--text-muted);font-size:.88rem">
+            <i class="fas fa-qrcode" style="font-size:2rem;margin-bottom:10px;display:block;color:var(--border)"></i>
+            لم يتم مسح أي QR بعد
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- All bookings table with attendance status -->
+    <div class="table-card">
+      <div class="table-toolbar">
+        <h3><i class="fas fa-users" style="color:var(--gold);margin-left:6px"></i> قائمة الطلاب المسجلين وحالة الحضور</h3>
+        <div class="search-wrap">
+          <i class="fas fa-search"></i>
+          <input type="text" class="tbl-search" placeholder="بحث..." oninput="searchAttendTable(this.value)">
+        </div>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr><th>#</th><th>الاسم</th><th>الكود</th><th>المعمل</th><th>الجهاز</th><th>التاريخ</th><th>حالة الحضور</th><th>وقت التسجيل</th><th>إجراء</th></tr>
+          </thead>
+          <tbody id="attendTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─── REPORTS PAGE ─── -->
+  <div class="page" id="page-reports">
+    <div class="report-grid">
+      <div class="report-card" onclick="exportExcel()">
+        <i class="fas fa-file-excel" style="color:#27ae60"></i>
+        <h4>تقرير الحجوزات الكامل</h4>
+        <p>تصدير جميع البيانات بصيغة Excel</p>
+      </div>
+      <div class="report-card" onclick="exportConfirmedExcel()">
+        <i class="fas fa-check-circle" style="color:var(--success)"></i>
+        <h4>تقرير الحجوزات المؤكدة</h4>
+        <p>تصدير المؤكدة فقط</p>
+      </div>
+      <div class="report-card" onclick="exportWaitExcel()">
+        <i class="fas fa-hourglass" style="color:var(--waiting)"></i>
+        <h4>تقرير قائمة الانتظار</h4>
+        <p>تصدير قائمة الانتظار</p>
+      </div>
+      <div class="report-card" onclick="exportLabReport()">
+        <i class="fas fa-flask" style="color:var(--navy-mid)"></i>
+        <h4>تقرير المعامل</h4>
+        <p>نسبة الإشغال لكل معمل</p>
+      </div>
+      <div class="report-card" onclick="printPage()">
+        <i class="fas fa-print"></i>
+        <h4>طباعة التقرير</h4>
+        <p>طباعة التقرير الحالي</p>
+      </div>
+      <div class="report-card" onclick="showToast('success','تم','جارٍ إنشاء ملف PDF...')">
+        <i class="fas fa-file-pdf" style="color:var(--danger)"></i>
+        <h4>تصدير PDF</h4>
+        <p>تصدير بصيغة PDF</p>
+      </div>
+    </div>
+
+    <div class="charts-row">
+      <div class="chart-card full">
+        <div class="card-header"><h3><i class="fas fa-chart-line"></i> إحصاءات الإشغال لكل معمل</h3></div>
+        <div class="chart-wrap" style="height:280px"><canvas id="reportChart"></canvas></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─── NOTIFICATIONS PAGE ─── -->
+  <div class="page" id="page-notifications">
+    <div class="section-header">
+      <h3><i class="fas fa-bell" style="color:var(--gold);margin-left:8px"></i> الإشعارات</h3>
+      <button class="topbar-btn" onclick="markAllRead()"><i class="fas fa-check-double"></i> قراءة الكل</button>
+    </div>
+    <div class="notif-list" id="notifList"></div>
+  </div>
+
+  <!-- ─── SETTINGS PAGE ─── -->
+  <div class="page" id="page-settings">
+    <div class="settings-grid">
+      <div class="settings-card">
+        <h4><i class="fas fa-cog"></i> إعدادات النظام</h4>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">السماح بالحجوزات الجديدة</div>
+            <div class="setting-desc">تفعيل أو تعطيل الحجز للطلاب</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="tog-bookings" checked>
+            <div class="toggle-track"></div>
+            <div class="toggle-knob"></div>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">قائمة الانتظار التلقائية</div>
+            <div class="setting-desc">إضافة للانتظار تلقائياً عند الامتلاء</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="tog-wait" checked>
+            <div class="toggle-track"></div>
+            <div class="toggle-knob"></div>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">إرسال تأكيد واتساب</div>
+            <div class="setting-desc">إرسال رسالة تأكيد للطالب</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="tog-wa" checked>
+            <div class="toggle-track"></div>
+            <div class="toggle-knob"></div>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">الوضع الليلي التلقائي</div>
+            <div class="setting-desc">تفعيل تلقائياً بعد الساعة 8م</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="tog-dark">
+            <div class="toggle-track"></div>
+            <div class="toggle-knob"></div>
+          </label>
+        </div>
+        <button class="save-btn" onclick="saveSettings()"><i class="fas fa-save"></i> حفظ الإعدادات</button>
+      </div>
+
+      <div class="settings-card">
+        <h4><i class="fas fa-sliders-h"></i> إعدادات المعامل</h4>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">الحد الأقصى للسعة</div>
+            <div class="setting-desc">عدد الأجهزة لكل معمل</div>
+          </div>
+        </div>
+        <input type="number" class="settings-inp" id="maxCapacity" value="20" min="1">
+        <div class="setting-row" style="margin-top:14px">
+          <div>
+            <div class="setting-label">كلمة مرور المدير</div>
+            <div class="setting-desc">تغيير كلمة مرور لوحة الإدارة</div>
+          </div>
+        </div>
+        <input type="password" class="settings-inp" id="newPass" placeholder="كلمة المرور الجديدة">
+        <input type="password" class="settings-inp" id="newPass2" placeholder="تأكيد كلمة المرور" style="margin-top:8px">
+        <button class="save-btn" onclick="changePassword()"><i class="fas fa-key"></i> تغيير كلمة المرور</button>
+      </div>
+
+      <div class="settings-card">
+        <h4><i class="fas fa-database"></i> إدارة البيانات</h4>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">حجم البيانات الحالي</div>
+            <div class="setting-desc" id="dataSize">0 حجز مسجل</div>
+          </div>
+        </div>
+        <button class="save-btn" onclick="exportExcel()" style="margin-top:14px;background:linear-gradient(135deg,#1a7a40,#27ae60)"><i class="fas fa-file-excel"></i> نسخة احتياطية Excel</button>
+        <button class="save-btn" onclick="clearAllData()" style="margin-top:8px;background:linear-gradient(135deg,#a00,#e03030)"><i class="fas fa-trash-alt"></i> مسح جميع البيانات</button>
+      </div>
+
+      <div class="settings-card">
+        <h4><i class="fas fa-info-circle"></i> معلومات النظام</h4>
+        <div class="setting-row"><div><div class="setting-label">إصدار النظام</div></div><div style="font-weight:900;color:var(--gold)">v2.0</div></div>
+        <div class="setting-row"><div><div class="setting-label">المطورون</div></div><div style="font-weight:800;font-size:.8rem;color:var(--navy-mid)">سيد صديق · عبدالله · عمر</div></div>
+        <div class="setting-row"><div><div class="setting-label">عدد المعامل</div></div><div style="font-weight:900">8</div></div>
+        <div class="setting-row"><div><div class="setting-label">أقصى سعة</div></div><div style="font-weight:900" id="maxCapDisp">20</div></div>
+        <div class="setting-row"><div><div class="setting-label">التواصل</div></div><div style="font-size:.72rem;color:var(--text-muted)">sayedsedeek19@gmail.com</div></div>
+      </div>
+    </div>
+  </div>
+
+</div><!-- /main-content -->
+
+<!-- ─── ADD BOOKING MODAL ─── -->
+<div class="modal-overlay" id="addModal">
+  <div class="modal">
+    <div class="modal-title"><i class="fas fa-plus-circle" style="color:var(--gold)"></i> إضافة حجز جديد</div>
+    <div class="modal-field">
+      <label>الاسم رباعياً</label>
+      <input type="text" class="modal-inp" id="m-name" placeholder="الاسم الكامل">
+    </div>
+    <div class="modal-field">
+      <label>الكود الأكاديمي</label>
+      <input type="text" class="modal-inp" id="m-id" placeholder="كود الطالب">
+    </div>
+    <div class="modal-field">
+      <label>رقم الموبايل</label>
+      <input type="tel" class="modal-inp" id="m-phone" placeholder="01XXXXXXXXX">
+    </div>
+    <div class="modal-field">
+      <label>المعمل</label>
+      <select class="modal-inp" id="m-lab">
+        <option value="">— اختر المعمل —</option>
+        <option>معمل الفيزياء العام</option>
+        <option>معمل الكيمياء الهندسي</option>
+        <option>معمل برمجة C++</option>
+        <option>معمل أساسيات الكهرباء</option>
+        <option>معمل إلكترونيات واتصالات</option>
+        <option>معمل آلات وقوى كهربائية</option>
+        <option>معمل ميكانيكا الآلات</option>
+        <option>معمل خرسانة ومواد</option>
+      </select>
+    </div>
+    <div class="modal-field">
+      <label>تاريخ الحجز</label>
+      <input type="date" class="modal-inp" id="m-date">
+    </div>
+    <div class="modal-field">
+      <label>الحالة</label>
+      <select class="modal-inp" id="m-status">
+        <option value="Confirmed">مؤكد</option>
+        <option value="Waiting List">قائمة انتظار</option>
+      </select>
+    </div>
+    <div class="modal-btns">
+      <button class="modal-btn primary" onclick="addBooking()"><i class="fas fa-plus"></i> إضافة</button>
+      <button class="modal-btn cancel-m" onclick="closeModal('addModal')">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- ─── CONFIRM DELETE MODAL ─── -->
+<div class="modal-overlay" id="deleteModal">
+  <div class="modal" style="max-width:360px;text-align:center">
+    <div style="font-size:3rem;color:var(--danger);margin-bottom:12px"><i class="fas fa-exclamation-triangle"></i></div>
+    <div class="modal-title" style="justify-content:center">تأكيد الحذف</div>
+    <p style="color:var(--text-muted);font-size:.88rem;margin-bottom:20px">هل أنت متأكد من حذف هذا الحجز؟ لا يمكن التراجع.</p>
+    <div class="modal-btns">
+      <button class="modal-btn" style="background:var(--danger);color:white" onclick="confirmDelete()">حذف</button>
+      <button class="modal-btn cancel-m" onclick="closeModal('deleteModal')">تراجع</button>
+    </div>
+  </div>
+</div>
+
+<!-- NEW BOOKING LIVE ALERT -->
+<div class="new-booking-alert" id="newBookingAlert">
+  <div class="alert-icon">🎓</div>
+  <div class="alert-content">
+    <div class="alert-title" id="alertTitle">حجز جديد!</div>
+    <div class="alert-detail" id="alertDetail"></div>
+    <div class="alert-time" id="alertTime"></div>
+  </div>
+</div>
+
+<!-- STUDENT DETAIL MODAL -->
+<div class="modal-overlay" id="studentModal">
+  <div class="modal" style="max-width:500px">
+    <div class="modal-title"><i class="fas fa-user-graduate" style="color:var(--gold)"></i> تفاصيل الطالب</div>
+    <div class="student-detail" id="studentDetailContent"></div>
+    <div class="modal-btns" style="margin-top:16px">
+      <button class="modal-btn primary" onclick="promoteFromDetail()"><i class="fas fa-arrow-up"></i> ترقية للمؤكد</button>
+      <button class="modal-btn" style="background:var(--danger);color:white" onclick="deleteFromDetail()"><i class="fas fa-trash"></i> حذف</button>
+      <button class="modal-btn cancel-m" onclick="closeModal('studentModal')">إغلاق</button>
+    </div>
+  </div>
+</div>
+
+<!-- TOAST CONTAINER -->
+<div class="toast-container" id="toastContainer"></div>
+
+<script>
+// ═══ SIDEBAR HELPERS — أول حاجة في الـ script عشان تكون متاحة دايماً ═══
+function closeMobileSidebar() {
+  var s = document.getElementById('sidebar');
+  var b = document.getElementById('sidebarBackdrop');
+  if (s) s.classList.remove('mobile-open');
+  if (b) b.classList.remove('show');
+  document.body.style.overflow = '';
+}
+function toggleMobileSidebar() {
+  var s = document.getElementById('sidebar');
+  var b = document.getElementById('sidebarBackdrop');
+  if (!s || !b) return;
+  var isOpen = s.classList.contains('mobile-open');
+  if (isOpen) { closeMobileSidebar(); }
+  else { s.classList.add('mobile-open'); b.classList.add('show'); document.body.style.overflow = 'hidden'; }
+}
+// ═══ MOBILE BOTTOM NAV ═══
+function mobileNavigate(page) {
+  // Update bottom nav active state
+  document.querySelectorAll('.mob-nav-item').forEach(b => b.classList.remove('active'));
+  var activeBtn = document.getElementById('mobnav-' + page);
+  if (activeBtn) activeBtn.classList.add('active');
+  // Navigate normally
+  navigate(page);
+}
+
+function updateMobileBadges() {
+  // Confirmed bookings badge
+  var confirmed = (typeof bookingsDB !== 'undefined') ? bookingsDB.filter(b => b.status === 'confirmed').length : 0;
+  var mbC = document.getElementById('mobBadgeConfirmed');
+  if (mbC) { mbC.textContent = confirmed; mbC.style.display = confirmed > 0 ? 'block' : 'none'; }
+
+  // Waitlist badge
+  var waiting = (typeof bookingsDB !== 'undefined') ? bookingsDB.filter(b => b.status === 'waiting').length : 0;
+  var mbW = document.getElementById('mobBadgeWait');
+  if (mbW) { mbW.textContent = waiting; mbW.style.display = waiting > 0 ? 'block' : 'none'; }
+
+  // Attendance badge
+  var attend = (typeof attendanceDB !== 'undefined') ? attendanceDB.filter(a => a.status === 'present').length : 0;
+  var mbA = document.getElementById('mobBadgeAttend');
+  if (mbA) { mbA.textContent = attend; mbA.style.display = attend > 0 ? 'block' : 'none'; }
+}
+
+
+// ═══════════ DATA ═══════════
+const MAX_CAP = 20;
+
+// قاعدة بيانات المستخدمين
+const USERS = {
+  'admin':          { pass: '1234',          displayName: 'مدير النظام',    forceChange: false },
+  'ibrahim shendy': { pass: 'ibrahim123',    displayName: 'إبراهيم شيندي',   forceChange: true  },
+};
+
+// تحميل كلمات المرور المخزنة (بعد التغيير)
+let savedPasses = JSON.parse(localStorage.getItem('adminUserPasses') || '{}');
+// دمج كلمات المرور المحفوظة
+Object.keys(savedPasses).forEach(u => {
+  if (USERS[u]) {
+    USERS[u].pass = savedPasses[u].pass;
+    USERS[u].forceChange = savedPasses[u].forceChange;
+  }
+});
+
+let currentLoggedUser = '';
+let adminPass = USERS['admin'].pass; // للتوافق مع الكود القديم
+
+const allLabs = [
+  { id:1, name:"معمل الفيزياء العام",      year:"إعدادي", dept:"عام",       time:"08:30 - 10:30", current:0 },
+  { id:2, name:"معمل الكيمياء الهندسي",    year:"إعدادي", dept:"عام",       time:"11:00 - 13:00", current:5 },
+  { id:3, name:"معمل برمجة C++",          year:"أولى",   dept:"حاسبات",    time:"09:00 - 11:00", current:0 },
+  { id:4, name:"معمل أساسيات الكهرباء",   year:"أولى",   dept:"كهرباء",    time:"12:00 - 14:00", current:0 },
+  { id:5, name:"معمل إلكترونيات واتصالات",year:"ثانية",  dept:"اتصالات",   time:"08:30 - 10:30", current:0 },
+  { id:6, name:"معمل آلات وقوى كهربائية", year:"ثانية",  dept:"قوى",       time:"10:30 - 12:30", current:0 },
+  { id:7, name:"معمل ميكانيكا الآلات",    year:"ثانية",  dept:"ميكانيكا",  time:"13:00 - 15:00", current:0 },
+  { id:8, name:"معمل خرسانة ومواد",       year:"ثانية",  dept:"مدني",      time:"09:00 - 11:00", current:0 },
+];
+const labIcons = {"فيزياء":"⚡","كيمياء":"🧪","برمجة":"💻","كهرباء":"🔌","إلكترونيات":"📡","واتصالات":"📡","آلات":"⚙️","ميكانيكا":"🔧","خرسانة":"🏗️"};
+function getIcon(n){for(const[k,i] of Object.entries(labIcons)){if(n.includes(k))return i;}return"🔬";}
+
+// bookingsDB — يتعبى من Firebase live listener
+if (typeof window.bookingsDB === 'undefined') window.bookingsDB = [];
+let bookingsDB = window.bookingsDB;
+Object.defineProperty(window, 'bookingsDB', {
+  get: function() { return bookingsDB; },
+  set: function(v) { bookingsDB = v; },
+  configurable: true
+});
+
+// attendanceDB — يتعبى من Firebase live listener  
+if (typeof window.attendanceDB === 'undefined') window.attendanceDB = [];
+let attendanceDB = window.attendanceDB;
+Object.defineProperty(window, 'attendanceDB', {
+  get: function() { return attendanceDB; },
+  set: function(v) { attendanceDB = v; },
+  configurable: true
+});
+let deleteIdx = -1;
+let currentPage = 1; const PER_PAGE = 8;
+let filteredData = [];
+
+const notifications = [
+  { id:1, icon:'fas fa-user-plus', type:'ni-blue', title:'حجز جديد', msg:'تم تسجيل حجز جديد في معمل الفيزياء.', time:'منذ دقيقتين', read:false },
+  { id:2, icon:'fas fa-exclamation-circle', type:'ni-orange', title:'معمل قارب الامتلاء', msg:'معمل الكيمياء الهندسي وصل 5/20.', time:'منذ 10 دقائق', read:false },
+  { id:3, icon:'fas fa-check-circle', type:'ni-green', title:'تصدير ناجح', msg:'تم تصدير ملف Excel بنجاح.', time:'منذ ساعة', read:false },
+  { id:4, icon:'fas fa-bell', type:'ni-red', title:'تذكير', msg:'لا تنسى مراجعة قائمة الانتظار اليوم.', time:'منذ 3 ساعات', read:false },
+];
+
+// ═══════════ LOGIN ═══════════
+function clearLoginCache(){
+  localStorage.removeItem('adminUserPasses');
+  document.getElementById('loginErr').style.display = 'none';
+  document.getElementById('loginUser').value = '';
+  document.getElementById('loginPass').value = '';
+  alert('تم مسح الكاش. جرب الدخول مجدداً بـ:\nإبراهيم شيندي: ibrahim shendy / ibrahim123\nالأدمن: admin / 1234');
+}
+
+function doLogin(){
+  const u = document.getElementById('loginUser').value.trim().toLowerCase();
+  const p = document.getElementById('loginPass').value.trim();
+  const err = document.getElementById('loginErr');
+
+  // إعادة بناء قائمة المستخدمين مع الباسوردات المحفوظة
+  const baseUsers = {
+    'admin':          { pass: '1234',       displayName: 'مدير النظام',  forceChange: false },
+    'ibrahim shendy': { pass: 'ibrahim123', displayName: 'إبراهيم شيندي', forceChange: true  },
+  };
+  let savedP = {};
+  try { savedP = JSON.parse(localStorage.getItem('adminUserPasses') || '{}'); } catch(e){}
+  Object.keys(savedP).forEach(function(key){
+    if(baseUsers[key]){
+      baseUsers[key].pass = savedP[key].pass;
+      baseUsers[key].forceChange = savedP[key].forceChange;
+    }
+  });
+
+  const user = baseUsers[u];
+  if (user && p === user.pass) {
+    currentLoggedUser = u;
+    Object.assign(USERS, baseUsers);
+    document.getElementById('loginScreen').style.display = 'none';
+
+    // إظهار الـ sidebar والـ main content بعد اللوجين
+    document.body.classList.add('logged-in');
+
+    const nameEl = document.querySelector('.admin-name');
+    const roleEl = document.querySelector('.admin-role');
+    const avatarEl = document.querySelector('.admin-avatar');
+    if(nameEl) nameEl.textContent = user.displayName;
+    if(avatarEl) avatarEl.textContent = user.displayName.charAt(0);
+    if(roleEl) roleEl.textContent = u === 'admin' ? 'صلاحيات كاملة' : 'مشرف معامل';
+
+    if (user.forceChange) {
+      const fScreen = document.getElementById('forcePassScreen');
+      fScreen.style.display = 'flex';
+      document.getElementById('welcomeUserName').textContent = user.displayName;
+    } else {
+      init();
+    }
+  } else {
+    err.style.display = 'block';
+    setTimeout(function(){ err.style.display = 'none'; }, 3000);
+  }
+}
+
+function doForceChangePass(){
+  const p1 = document.getElementById('forceNewPass').value;
+  const p2 = document.getElementById('forceConfirmPass').value;
+  const errEl = document.getElementById('forcePassErr');
+  
+  if (!p1 || p1.length < 6) {
+    errEl.textContent = '❌ كلمة المرور يجب أن تكون 6 أحرف على الأقل';
+    errEl.style.display = 'block'; return;
+  }
+  if (p1 !== p2) {
+    errEl.textContent = '❌ كلمتا المرور غير متطابقتين';
+    errEl.style.display = 'block'; return;
+  }
+  
+  // حفظ كلمة المرور الجديدة
+  USERS[currentLoggedUser].pass = p1;
+  USERS[currentLoggedUser].forceChange = false;
+  
+  // تخزين في localStorage
+  savedPasses[currentLoggedUser] = { pass: p1, forceChange: false };
+  localStorage.setItem('adminUserPasses', JSON.stringify(savedPasses));
+  
+  document.getElementById('forcePassScreen').style.display = 'none';
+  document.getElementById('forceNewPass').value = '';
+  document.getElementById('forceConfirmPass').value = '';
+  
+  showToast('success', 'تم بنجاح', 'تم تغيير كلمة المرور. مرحباً بك!');
+  init();
+}
+
+function doLogout(){
+  currentLoggedUser = '';
+  document.body.classList.remove('logged-in');
+  document.getElementById('loginScreen').style.display = 'flex';
+  document.getElementById('loginUser').value = '';
+  document.getElementById('loginPass').value = '';
+}
+
+// ═══════════ INIT ═══════════
+function init(){
+  // مزامنة عدد الحجوزات مع المعامل من البيانات المحفوظة
+  allLabs.forEach(lab => {
+    const count = bookingsDB.filter(b => b.Lab === lab.name).length;
+    if (count > 0) lab.current = count;
+  });
+  lastKnownCount = bookingsDB.length;
+  
+  renderDashboard();
+  renderLabsGrid();
+  renderSchedule();
+  renderNotifications();
+  updateBadges();
+  renderConfirmedTable();
+  renderWaitTable();
+  renderSettingsDataSize();
+  initCharts();
+  checkLabCapacityWarnings();
+  updateAttendStats();
+  
+  // BroadcastChannel للاستقبال الفوري من صفحة الطلاب
+  try {
+    const bc = new BroadcastChannel('lab_booking_sync');
+    bc.onmessage = function(e) {
+      if (e.data && e.data.type === 'booking_update') {
+        processSyncUpdate(e.data.data);
+        lastSyncTimestamp = String(e.data.ts);
+      }
+    };
+  } catch(err) {}
+}
+
+// ═══════════ NAVIGATE (moved to mobile section above) ═══════════
+
+// ═══════════ DASHBOARD ═══════════
+function renderDashboard(){
+  const conf=bookingsDB.filter(b=>b.Status==='Confirmed');
+  const wait=bookingsDB.filter(b=>b.Status==='Waiting List');
+  document.getElementById('sc-confirmed').textContent=conf.length;
+  document.getElementById('sc-wait').textContent=wait.length;
+  document.getElementById('sc-total').textContent=bookingsDB.length;
+  updateBadges();
+  filteredData=[...bookingsDB].reverse();
+  renderTable();
+  updateLabCharts();
+}
+
+// ═══════════ TABLE ═══════════
+function renderTable(){
+  const start=(currentPage-1)*PER_PAGE;
+  const end=start+PER_PAGE;
+  const pageData=filteredData.slice(start,end);
+  const tbody=document.getElementById('mainTableBody');
+  if(!filteredData.length){
+    tbody.innerHTML='<tr><td colspan="10"><div class="empty-state"><i class="fas fa-inbox"></i><p>لا توجد حجوزات بعد</p></div></td></tr>';
+    document.getElementById('paginationInfo').textContent='عرض 0 من 0';
+    document.getElementById('paginationBtns').innerHTML='';
+    return;
+  }
+  tbody.innerHTML=pageData.map((b,i)=>`
+    <tr>
+      <td><span style="color:var(--text-muted);font-size:.78rem">${start+i+1}</span></td>
+      <td class="td-name">${b.Name}</td>
+      <td class="td-id">${b.ID}</td>
+      <td>${b.Lab}</td>
+      <td class="td-device"><i class="fas fa-desktop"></i> ${b.Device}</td>
+      <td>${b.Date}</td>
+      <td style="font-size:.78rem;color:var(--text-muted)">${b.Time}</td>
+      <td style="font-size:.78rem;direction:ltr">${b.Phone}</td>
+      <td><span class="badge ${b.Status==='Confirmed'?'badge-confirmed':'badge-waiting'}">${b.Status==='Confirmed'?'✅ مؤكد':'⏳ انتظار'}</span></td>
+      <td>
+        <div class="action-btns">
+          <button class="act-btn" title="تفاصيل" onclick="showStudentDetail('${b.ID}')" style="color:var(--navy-mid)"><i class="fas fa-eye"></i></button>
+          <button class="act-btn confirm-btn" title="ترقية للمؤكد" onclick="promoteOne('${b.ID}')"><i class="fas fa-arrow-up"></i></button>
+          <button class="act-btn" title="حذف" onclick="deleteBooking('${b.ID}')"><i class="fas fa-trash"></i></button>
+        </div>
+      </td>
+    </tr>`).join('');
+  document.getElementById('paginationInfo').textContent=`عرض ${Math.min(end,filteredData.length)} من ${filteredData.length}`;
+  renderPagination(Math.ceil(filteredData.length/PER_PAGE));
+}
+
+function renderPagination(total){
+  const c=document.getElementById('paginationBtns');
+  if(total<=1){c.innerHTML='';return;}
+  c.innerHTML=Array.from({length:total},(_,i)=>`<button class="page-btn ${i+1===currentPage?'active':''}" onclick="goPage(${i+1})">${i+1}</button>`).join('');
+}
+function goPage(p){currentPage=p;renderTable();}
+function searchTable(q){
+  filteredData=[...bookingsDB].reverse().filter(b=>b.Name.includes(q)||b.ID.includes(q)||b.Lab.includes(q));
+  currentPage=1; renderTable();
+}
+function filterStatus(s){
+  filteredData=[...bookingsDB].reverse().filter(b=>s?b.Status===s:true);
+  currentPage=1; renderTable();
+}
+
+// ═══════════ CONFIRMED TABLE ═══════════
+function renderConfirmedTable(q='',lab=''){
+  let data=bookingsDB.filter(b=>b.Status==='Confirmed');
+  if(q) data=data.filter(b=>b.Name.includes(q)||b.ID.includes(q));
+  if(lab) data=data.filter(b=>b.Lab===lab);
+  const tbody=document.getElementById('confirmedTableBody');
+  if(!data.length){tbody.innerHTML='<tr><td colspan="9"><div class="empty-state"><i class="fas fa-inbox"></i><p>لا توجد حجوزات مؤكدة</p></div></td></tr>';return;}
+  tbody.innerHTML=data.map((b,i)=>`<tr>
+    <td>${i+1}</td><td class="td-name">${b.Name}</td><td class="td-id">${b.ID}</td>
+    <td>${b.Lab}</td><td class="td-device"><i class="fas fa-desktop"></i> ${b.Device}</td>
+    <td>${b.Date}</td><td style="font-size:.78rem;color:var(--text-muted)">${b.Time}</td>
+    <td style="font-size:.78rem;direction:ltr">${b.Phone}</td>
+    <td><div class="action-btns"><button class="act-btn" onclick="deleteBooking('${b.ID}')"><i class="fas fa-trash"></i></button></div></td>
+  </tr>`).join('');
+}
+function searchTable2(q,status){renderConfirmedTable(q);}
+function filterByLab(lab,status){renderConfirmedTable('',lab);}
+
+// ═══════════ WAITLIST TABLE ═══════════
+function renderWaitTable(){
+  const data=bookingsDB.filter(b=>b.Status==='Waiting List');
+  const tbody=document.getElementById('waitTableBody');
+  if(!data.length){tbody.innerHTML='<tr><td colspan="8"><div class="empty-state"><i class="fas fa-inbox"></i><p>قائمة الانتظار فارغة</p></div></td></tr>';return;}
+  tbody.innerHTML=data.map((b,i)=>`<tr>
+    <td>${i+1}</td><td class="td-name">${b.Name}</td><td class="td-id">${b.ID}</td>
+    <td>${b.Lab}</td><td class="td-device">${b.Device}</td><td>${b.Date}</td>
+    <td style="direction:ltr;font-size:.78rem">${b.Phone}</td>
+    <td><div class="action-btns">
+      <button class="act-btn confirm-btn" title="ترقية لمؤكد" onclick="promoteOne('${b.ID}')"><i class="fas fa-check"></i></button>
+      <button class="act-btn" onclick="deleteBooking('${b.ID}')"><i class="fas fa-trash"></i></button>
+    </div></td>
+  </tr>`).join('');
+}
+
+// ═══════════ PROMOTE ═══════════
+function promoteOne(id){
+  const b=bookingsDB.find(x=>x.ID===id&&x.Status==='Waiting List');
+  if(b){b.Status='Confirmed';saveDB();renderDashboard();renderWaitTable();renderConfirmedTable();showToast('success','تمت الترقية',`تم ترقية ${b.Name} للحجز المؤكد`);}
+}
+function promoteAll(){
+  bookingsDB.filter(b=>b.Status==='Waiting List').forEach(b=>b.Status='Confirmed');
+  saveDB(); renderDashboard(); renderWaitTable(); renderConfirmedTable();
+  showToast('success','تمت الترقية','تم ترقية جميع قائمة الانتظار');
+}
+
+// ═══════════ DELETE ═══════════
+function deleteBooking(id){
+  deleteIdx=id;
+  document.getElementById('deleteModal').classList.add('show');
+}
+function confirmDelete(){
+  const idx=bookingsDB.findIndex(b=>b.ID===deleteIdx);
+  if(idx>-1){
+    const lab=allLabs.find(l=>l.name===bookingsDB[idx].Lab);
+    if(lab&&lab.current>0)lab.current--;
+    showToast('info','تم الحذف',`تم حذف حجز ${bookingsDB[idx].Name}`);
+    bookingsDB.splice(idx,1);
+    saveDB(); renderDashboard(); renderConfirmedTable(); renderWaitTable(); renderLabsGrid();
+  }
+  closeModal('deleteModal');
+}
+
+// ═══════════ ADD BOOKING ═══════════
+function openAddModal(){ document.getElementById('addModal').classList.add('show'); }
+function addBooking(){
+  const name=document.getElementById('m-name').value.trim();
+  const id=document.getElementById('m-id').value.trim();
+  const phone=document.getElementById('m-phone').value.trim();
+  const lab=document.getElementById('m-lab').value;
+  const date=document.getElementById('m-date').value;
+  const status=document.getElementById('m-status').value;
+  if(!name||!id||!lab||!date){showToast('error','بيانات ناقصة','يرجى تعبئة جميع الحقول');return;}
+  const labObj=allLabs.find(l=>l.name===lab);
+  labObj.current++;
+  bookingsDB.push({Name:name,ID:id,Phone:phone,Lab:lab,Date:date,Time:labObj?labObj.time:'',Device:`PC-${labObj.current}`,Status:status});
+  saveDB(); closeModal('addModal'); renderDashboard(); renderConfirmedTable(); renderWaitTable(); renderLabsGrid();
+  showToast('success','تمت الإضافة',`تم تسجيل ${name} بنجاح`);
+  ['m-name','m-id','m-phone','m-date'].forEach(f=>document.getElementById(f).value='');
+  document.getElementById('m-lab').selectedIndex=0;
+}
+
+// ═══════════ LABS GRID ═══════════
+function renderLabsGrid(){
+  const grid=document.getElementById('labsGrid');
+  grid.innerHTML=allLabs.map(l=>{
+    const pct=Math.min(100,Math.round(l.current/MAX_CAP*100));
+    const isFull=l.current>=MAX_CAP;
+    const locked=l.locked;
+    const cls=locked?'locked':isFull?'full':'';
+    const pillCls=locked?'pill-locked':isFull?'pill-full':'pill-open';
+    const pillTxt=locked?'🔒 مقفول':isFull?'⚠️ ممتلئ':'✅ متاح';
+    const fillCls=pct>=100?'full':pct>=70?'warn':'';
+    return`<div class="lab-mgmt-card ${cls}">
+      <div class="lab-status-pill ${pillCls}">${pillTxt}</div>
+      <div class="lab-top">
+        <div class="lab-emoji">${getIcon(l.name)}</div>
+        <div><div class="lab-title">${l.name}</div><div class="lab-meta">⏰ ${l.time} | ${l.year} — ${l.dept}</div></div>
+      </div>
+      <div class="lab-stats">
+        <div class="lab-stat"><div class="lab-stat-val">${l.current}</div><div class="lab-stat-lbl">محجوز</div></div>
+        <div class="lab-stat"><div class="lab-stat-val">${MAX_CAP-l.current}</div><div class="lab-stat-lbl">متاح</div></div>
+        <div class="lab-stat"><div class="lab-stat-val">${pct}%</div><div class="lab-stat-lbl">إشغال</div></div>
+      </div>
+      <div class="lab-progress"><div class="lab-progress-fill ${fillCls}" style="width:${pct}%"></div></div>
+      <div class="lab-actions">
+        <button class="lab-action-btn" onclick="resetLab(${l.id})"><i class="fas fa-redo"></i> تصفير</button>
+        <button class="lab-action-btn danger" onclick="toggleLock(${l.id})">${locked?'<i class="fas fa-unlock"></i> فتح':'<i class="fas fa-lock"></i> قفل'}</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+function resetLab(id){
+  const l=allLabs.find(x=>x.id===id);
+  if(l){l.current=0;bookingsDB=bookingsDB.filter(b=>b.Lab!==l.name);saveDB();renderLabsGrid();renderDashboard();showToast('info','تم التصفير',`تم تصفير ${l.name}`);}
+}
+function toggleLock(id){
+  const l=allLabs.find(x=>x.id===id);
+  if(l){l.locked=!l.locked;renderLabsGrid();showToast(l.locked?'error':'success',l.locked?'تم القفل':'تم الفتح',l.name);}
+}
+function resetAllLabs(){
+  allLabs.forEach(l=>{l.current=0;l.locked=false;});
+  bookingsDB=[];saveDB();renderLabsGrid();renderDashboard();
+  showToast('info','تم التصفير الكامل','تم إعادة تعيين جميع المعامل');
+}
+
+// ═══════════ SCHEDULE ═══════════
+function renderSchedule(){
+  const body=document.getElementById('scheduleBody');
+  body.innerHTML=allLabs.map(l=>{
+    const free=MAX_CAP-l.current;
+    return`<tr>
+      <td><b>${getIcon(l.name)} ${l.name}</b></td>
+      <td>${l.year}</td><td>${l.dept}</td>
+      <td style="direction:ltr;text-align:right">${l.time}</td>
+      <td>${MAX_CAP}</td>
+      <td><span class="badge badge-waiting">${l.current}</span></td>
+      <td><span class="badge ${free>0?'badge-confirmed':'badge-cancelled'}">${free}</span></td>
+    </tr>`;
+  }).join('');
+}
+
+// ═══════════ CHARTS ═══════════
+let labChartInst=null, statusChartInst=null, reportChartInst=null;
+function initCharts(){
+  const isDark=document.body.classList.contains('dark');
+  const textColor=isDark?'#8aaacb':'#6b7a8d';
+  const gridColor=isDark?'#1e3050':'#e0e8f5';
+
+  // Lab distribution
+  const lCtx=document.getElementById('labChart').getContext('2d');
+  if(labChartInst)labChartInst.destroy();
+  labChartInst=new Chart(lCtx,{
+    type:'bar',
+    data:{
+      labels:allLabs.map(l=>l.name.replace('معمل ','').substring(0,15)),
+      datasets:[{
+        label:'محجوز',
+        data:allLabs.map(l=>l.current),
+        backgroundColor:'rgba(0,68,168,.7)',
+        borderRadius:8, borderSkipped:false,
+      },{
+        label:'متاح',
+        data:allLabs.map(l=>MAX_CAP-l.current),
+        backgroundColor:'rgba(13,158,110,.4)',
+        borderRadius:8, borderSkipped:false,
+      }]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:textColor,font:{family:'Cairo',size:11}}}},
+      scales:{
+        x:{ticks:{color:textColor,font:{family:'Cairo',size:9}},grid:{color:gridColor}},
+        y:{ticks:{color:textColor,font:{family:'Cairo'}},grid:{color:gridColor},max:MAX_CAP}
+      }
+    }
+  });
+
+  // Status pie
+  const conf=bookingsDB.filter(b=>b.Status==='Confirmed').length;
+  const wait=bookingsDB.filter(b=>b.Status==='Waiting List').length;
+  const sCtx=document.getElementById('statusChart').getContext('2d');
+  if(statusChartInst)statusChartInst.destroy();
+  statusChartInst=new Chart(sCtx,{
+    type:'doughnut',
+    data:{
+      labels:['مؤكد','انتظار','متاح (فارغ)'],
+      datasets:[{
+        data:[conf,wait,Math.max(0,allLabs.reduce((a,l)=>a+(MAX_CAP-l.current),0))],
+        backgroundColor:['rgba(13,158,110,.8)','rgba(41,128,217,.8)','rgba(224,224,224,.5)'],
+        borderWidth:2, borderColor:isDark?'#15243a':'white',
+      }]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{position:'bottom',labels:{color:textColor,font:{family:'Cairo',size:11},padding:12}}}
+    }
+  });
+}
+function updateLabCharts(){ if(labChartInst){ labChartInst.data.datasets[0].data=allLabs.map(l=>l.current); labChartInst.data.datasets[1].data=allLabs.map(l=>MAX_CAP-l.current); labChartInst.update(); } if(statusChartInst){const conf=bookingsDB.filter(b=>b.Status==='Confirmed').length,wait=bookingsDB.filter(b=>b.Status==='Waiting List').length; statusChartInst.data.datasets[0].data=[conf,wait,allLabs.reduce((a,l)=>a+(MAX_CAP-l.current),0)];statusChartInst.update();} }
+function initReportChart(){
+  const isDark=document.body.classList.contains('dark');
+  const textColor=isDark?'#8aaacb':'#6b7a8d';
+  const gridColor=isDark?'#1e3050':'#e0e8f5';
+  const rCtx=document.getElementById('reportChart').getContext('2d');
+  if(reportChartInst)reportChartInst.destroy();
+  reportChartInst=new Chart(rCtx,{
+    type:'bar',
+    data:{
+      labels:allLabs.map(l=>l.name.replace('معمل ','')),
+      datasets:[{
+        label:'نسبة الإشغال %',
+        data:allLabs.map(l=>Math.round(l.current/MAX_CAP*100)),
+        backgroundColor:allLabs.map(l=>{const p=l.current/MAX_CAP;return p>=1?'rgba(224,48,48,.8)':p>=.7?'rgba(224,128,32,.8)':'rgba(0,68,168,.8)';}),
+        borderRadius:8, borderSkipped:false,
+      }]
+    },
+    options:{
+      responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{labels:{color:textColor,font:{family:'Cairo'}}}},
+      scales:{
+        x:{ticks:{color:textColor,font:{family:'Cairo',size:9}},grid:{color:gridColor}},
+        y:{ticks:{color:textColor,font:{family:'Cairo'},callback:v=>v+'%'},grid:{color:gridColor},max:100}
+      }
+    }
+  });
+}
+
+// ═══════════ NOTIFICATIONS ═══════════
+function renderNotifications(){
+  const list=document.getElementById('notifList');
+  list.innerHTML=notifications.map(n=>`
+    <div class="notif-item ${n.read?'':'unread'}" id="notif-${n.id}">
+      <div class="notif-icon-wrap ${n.type}"><i class="${n.icon}"></i></div>
+      <div class="notif-content">
+        <div class="notif-title">${n.title}</div>
+        <div class="notif-msg">${n.msg}</div>
+        <div class="notif-time"><i class="far fa-clock"></i> ${n.time}</div>
+      </div>
+      ${n.read?'':'<div class="notif-unread-dot"></div>'}
+    </div>`).join('');
+}
+function markAllRead(){
+  notifications.forEach(n=>n.read=true);
+  renderNotifications();
+  document.getElementById('navBadgeNotif').textContent='0';
+  showToast('success','تم','تم تحديد الكل كمقروء');
+}
+
+// ═══════════ EXPORT ═══════════
+function buildExcelData(data){
+  return data.map(b=>({
+    "اسم الطالب":b.Name,"كود الطالب":b.ID,"رقم الموبايل":b.Phone,
+    "المعمل المحجوز":b.Lab,"رقم الجهاز":b.Device,"تاريخ الحجز":b.Date,
+    "وقت المعمل":b.Time,"حالة الحجز":b.Status==='Confirmed'?'مؤكد':'قائمة انتظار'
+  }));
+}
+function doExport(data,fname){
+  if(!data.length){showToast('error','تحذير','لا توجد بيانات');return;}
+  const ws=XLSX.utils.json_to_sheet(buildExcelData(data));
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,"سجل الحجوزات");
+  XLSX.writeFile(wb,fname);
+  showToast('success','تم التصدير','تم تحميل الملف بنجاح');
+}
+function exportExcel(){ doExport(bookingsDB,'كشف_المعامل_الكامل.xlsx'); }
+function exportConfirmedExcel(){ doExport(bookingsDB.filter(b=>b.Status==='Confirmed'),'كشف_المؤكدة.xlsx'); }
+function exportWaitExcel(){ doExport(bookingsDB.filter(b=>b.Status==='Waiting List'),'كشف_الانتظار.xlsx'); }
+function exportLabReport(){
+  const data=allLabs.map(l=>({'المعمل':l.name,'الفرقة':l.year,'القسم':l.dept,'الوقت':l.time,'المحجوز':l.current,'المتاح':MAX_CAP-l.current,'السعة الكاملة':MAX_CAP,'نسبة الإشغال':Math.round(l.current/MAX_CAP*100)+'%'}));
+  const ws=XLSX.utils.json_to_sheet(data);
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,'إحصاء المعامل');
+  XLSX.writeFile(wb,'تقرير_المعامل.xlsx');
+  showToast('success','تم التصدير','تقرير المعامل جاهز');
+}
+function printPage(){ window.print(); }
+
+// ═══════════ ATTENDANCE & QR SCANNER ═══════════
+// attendanceDB يتعبى من Firebase — اتعرف فوق في الـ defineProperty
+
+let scannerStream = null;
+let scannerActive = false;
+let lastScannedToken = '';
+let scannerAnimFrame = null;
+let attendFilterLab = '';
+
+function saveAttendance() {
+  if (window.saveAttendanceToFirebase) {
+    window.saveAttendanceToFirebase(attendanceDB);
+  } else {
+    localStorage.setItem('attendanceDB', JSON.stringify(attendanceDB));
+  }
+}
+
+// QR_INTERVAL must match user page (300 seconds = 5 minutes)
+const ADMIN_QR_INTERVAL = 300;
+
+function verifyQRToken(qrData) {
+  try {
+    const data = JSON.parse(qrData);
+    const { id, lab, device, date, token, window: qrWindow } = data;
+
+    if (!id || !lab || !token) {
+      return { ok: false, reason: 'بيانات QR غير مكتملة' };
+    }
+
+    // Verify time window — accept current and previous window (grace period)
+    const nowWindow = Math.floor(Date.now() / (ADMIN_QR_INTERVAL * 1000));
+    if (Math.abs(nowWindow - qrWindow) > 1) {
+      return { ok: false, reason: 'انتهت صلاحية الكود — اطلب من الطالب كوداً جديداً' };
+    }
+
+    // Re-compute expected token (match user page exactly)
+    const raw = `${id}|${lab}|${device}|${date}|${qrWindow}`;
+    let hash = 0;
+    for (let i = 0; i < raw.length; i++) { hash = ((hash << 5) - hash) + raw.charCodeAt(i); hash |= 0; }
+    const expected = Math.abs(hash).toString(36).toUpperCase().padStart(8, '0');
+    if (token !== expected) {
+      return { ok: false, reason: `كود غير صالح (متوقع: ${expected}، وصل: ${token})` };
+    }
+
+    // Check booking exists — use String comparison to avoid type mismatch
+    const booking = bookingsDB.find(b => String(b.ID) === String(id) && b.Lab === lab);
+    if (!booking) {
+      // Try partial match (ID only) to give better error
+      const byID = bookingsDB.find(b => String(b.ID) === String(id));
+      if (byID) {
+        return { ok: false, reason: `الطالب ${byID.Name} غير محجوز في "${lab}" — حجزه في "${byID.Lab}"` };
+      }
+      return { ok: false, reason: `لا يوجد حجز للطالب (كود: ${id})` };
+    }
+
+    return { ok: true, booking };
+  } catch(e) {
+    return { ok: false, reason: 'QR غير صالح — تأكد من مسح الكود الصحيح' };
+  }
+}
+
+function markAttendance(qrData) {
+  if (qrData === lastScannedToken) return; // debounce
+  lastScannedToken = qrData;
+  setTimeout(() => { lastScannedToken = ''; }, 4000);
+
+  const result = verifyQRToken(qrData);
+  const statusEl = document.getElementById('scanStatus');
+
+  if (!result.ok) {
+    statusEl.className = 'scan-error';
+    statusEl.innerHTML = `<i class="fas fa-times-circle"></i> ${result.reason}`;
+    setTimeout(() => setScanIdle(), 3000);
+    return;
+  }
+
+  const b = result.booking;
+
+  // Check already marked
+  const existing = attendanceDB.find(a => String(a.ID) === String(b.ID) && a.Lab === b.Lab && a.Date === b.Date);
+  if (existing && existing.status === 'present') {
+    statusEl.className = 'scan-warn';
+    statusEl.innerHTML = `<i class="fas fa-exclamation-triangle"></i> ${b.Name} — تم تسجيل حضوره مسبقاً!`;
+    setTimeout(() => setScanIdle(), 3000);
+    return;
+  }
+
+  // Mark present
+  if (existing) {
+    existing.status = 'present';
+    existing.scannedAt = new Date().toLocaleTimeString('ar-EG');
+  } else {
+    attendanceDB.push({
+      ID: String(b.ID), Name: b.Name, Lab: b.Lab, Device: b.Device,
+      Date: b.Date, Time: b.Time, Phone: b.Phone,
+      status: 'present', scannedAt: new Date().toLocaleTimeString('ar-EG')
+    });
+  }
+
+  saveAttendance(); // Firebase بيبعت الإشعار للطلاب تلقائياً
+  renderAttendLog();
+  renderAttendTable();
+  updateAttendStats();
+  updateBadges();
+
+  statusEl.className = 'scan-success';
+  statusEl.innerHTML = `<i class="fas fa-check-circle"></i> ✅ تم تسجيل حضور ${b.Name} في ${b.Lab}`;
+  showToast('success', 'حضور مسجل', `${b.Name} — ${b.Lab}`);
+  setTimeout(() => setScanIdle(), 4000);
+}
+
+function setScanIdle() {
+  const el = document.getElementById('scanStatus');
+  if (el) { el.className = 'scan-idle'; el.innerHTML = '<i class="fas fa-qrcode"></i> في انتظار المسح...'; }
+}
+
+// Smart manual entry: auto-detects input type
+// 1. JSON string  → treat as full QR scan
+// 2. QR token (8-char alphanumeric like 00Y4FT67) → lookup in stored QR tokens
+// 3. Plain student ID → direct lookup in bookingsDB
+function smartManualEntry() {
+  const raw = document.getElementById('manualStudentID').value.trim();
+  if (!raw) { showToast('error', 'تنبيه', 'أدخل كود الطالب أو كود QR أولاً'); return; }
+
+  // Case 1: full JSON QR data
+  if (raw.startsWith('{')) {
+    markAttendance(raw);
+    document.getElementById('manualStudentID').value = '';
+    return;
+  }
+
+  // Case 2: QR token text (8-char alphanumeric, e.g. "00Y4FT67")
+  // Search all stored QR tokens — من Firebase أولاً، ثم localStorage كـ fallback
+  const upperRaw = raw.toUpperCase();
+  let foundQRData = null;
+
+  // من Firebase (window._fbQRTokens = { studentID: qrDataJSON })
+  if (window._fbQRTokens) {
+    for (const [sid, qrDataStr] of Object.entries(window._fbQRTokens)) {
+      try {
+        const stored = JSON.parse(qrDataStr);
+        if (stored && stored.token && stored.token.toUpperCase() === upperRaw) {
+          foundQRData = qrDataStr;
+          break;
+        }
+      } catch(e) {}
+    }
+  }
+
+  // fallback: localStorage
+  if (!foundQRData) {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('currentQRToken_')) {
+        try {
+          const stored = JSON.parse(localStorage.getItem(key));
+          if (stored && stored.token && stored.token.toUpperCase() === upperRaw) {
+            foundQRData = JSON.stringify(stored);
+            break;
+          }
+        } catch(e) {}
+      }
+    }
+  }
+  if (foundQRData) {
+    markAttendance(foundQRData);
+    document.getElementById('manualStudentID').value = '';
+    return;
+  }
+
+  // Case 3: plain student ID
+  markManual();
+}
+
+function markManual() {
+  const rawID = document.getElementById('manualStudentID').value.trim();
+  if (!rawID) { showToast('error', 'تنبيه', 'أدخل كود الطالب أولاً'); return; }
+
+  // Search by string comparison (handle number/string mismatch)
+  const booking = bookingsDB.find(b => String(b.ID) === String(rawID));
+  if (!booking) {
+    showToast('error', 'غير موجود', `لا يوجد أي حجز بالكود ${rawID} — تأكد من الكود`);
+    return;
+  }
+
+  // If Waiting List, still allow marking (or show warning)
+  if (booking.Status === 'Waiting List') {
+    showToast('info', 'قائمة انتظار', `${booking.Name} على قائمة الانتظار في ${booking.Lab} — هل تريد تسجيل حضوره؟`);
+  }
+
+  const existing = attendanceDB.find(a => String(a.ID) === String(rawID) && a.Lab === booking.Lab);
+  if (existing && existing.status === 'present') {
+    showToast('info', 'مسجل مسبقاً', `${booking.Name} تم تسجيل حضوره بالفعل في ${booking.Lab}`);
+    document.getElementById('manualStudentID').value = '';
+    return;
+  }
+
+  if (existing) { existing.status = 'present'; existing.scannedAt = new Date().toLocaleTimeString('ar-EG'); }
+  else attendanceDB.push({ ID: String(booking.ID), Name: booking.Name, Lab: booking.Lab, Device: booking.Device, Date: booking.Date, Time: booking.Time, Phone: booking.Phone, status: 'present', scannedAt: new Date().toLocaleTimeString('ar-EG') });
+
+  saveAttendance(); // Firebase بيبعت إشعار للطلاب تلقائياً
+  renderAttendLog(); renderAttendTable(); updateAttendStats(); updateBadges();
+
+  const statusEl = document.getElementById('scanStatus');
+  statusEl.className = 'scan-success';
+  statusEl.innerHTML = `<i class="fas fa-check-circle"></i> ✅ تم تسجيل حضور ${booking.Name} — ${booking.Lab}`;
+  setTimeout(() => setScanIdle(), 3000);
+
+  showToast('success', 'تم تسجيل الحضور', `${booking.Name} — ${booking.Lab}`);
+  document.getElementById('manualStudentID').value = '';
+}
+
+function markAllPresent() {
+  if (!confirm('تسجيل حضور جميع الطلاب المؤكدين؟')) return;
+  bookingsDB.filter(b => b.Status === 'Confirmed').forEach(b => {
+    const ex = attendanceDB.find(a => a.ID === b.ID && a.Lab === b.Lab);
+    if (!ex) attendanceDB.push({ ID:b.ID, Name:b.Name, Lab:b.Lab, Device:b.Device, Date:b.Date, Time:b.Time, Phone:b.Phone, status:'present', scannedAt:new Date().toLocaleTimeString('ar-EG') });
+    else ex.status = 'present';
+  });
+  saveAttendance(); renderAttendLog(); renderAttendTable(); updateAttendStats(); updateBadges();
+  showToast('success', 'تم', 'تم تسجيل حضور الجميع');
+}
+
+function clearAttendance() {
+  if (!confirm('مسح سجل الحضور كاملاً؟')) return;
+  attendanceDB = []; saveAttendance(); renderAttendLog(); renderAttendTable(); updateAttendStats(); updateBadges();
+  showToast('info', 'تم المسح', 'سجل الحضور فارغ الآن');
+}
+
+function filterAttendLog(lab) { attendFilterLab = lab; renderAttendLog(); }
+
+function renderAttendLog() {
+  const log = document.getElementById('attendLog');
+  let data = [...attendanceDB].reverse();
+  if (attendFilterLab) data = data.filter(a => a.Lab === attendFilterLab);
+  if (!data.length) {
+    log.innerHTML = '<div style="text-align:center;padding:40px;color:var(--text-muted);font-size:.88rem"><i class="fas fa-qrcode" style="font-size:2rem;margin-bottom:10px;display:block;color:var(--border)"></i>لم يتم مسح أي QR بعد</div>';
+    return;
+  }
+  log.innerHTML = data.map(a => `
+    <div class="attend-item ${a.status}">
+      <div class="attend-icon ${a.status === 'present' ? 'ai-green' : 'ai-red'}">
+        <i class="fas ${a.status === 'present' ? 'fa-check' : 'fa-times'}"></i>
+      </div>
+      <div class="attend-info">
+        <div class="attend-name">${a.Name} <span style="font-size:.72rem;color:var(--text-muted);font-family:monospace">(${a.ID})</span></div>
+        <div class="attend-meta"><i class="fas fa-flask" style="margin-left:3px"></i>${a.Lab} — ${a.Device}</div>
+      </div>
+      <div style="text-align:left">
+        <span class="attend-badge ${a.status === 'present' ? 'ab-present' : 'ab-absent'}">${a.status === 'present' ? '✅ حاضر' : '❌ غائب'}</span>
+        <div class="attend-time" style="margin-top:4px">${a.scannedAt || '—'}</div>
+      </div>
+    </div>`).join('');
+}
+
+function renderAttendTable(q = '') {
+  const tbody = document.getElementById('attendTableBody');
+  if (!tbody) return;
+  let confirmed = bookingsDB.filter(b => b.Status === 'Confirmed');
+  if (q) confirmed = confirmed.filter(b => b.Name.includes(q) || b.ID.includes(q));
+  if (!confirmed.length) {
+    tbody.innerHTML = '<tr><td colspan="9"><div class="empty-state"><i class="fas fa-inbox"></i><p>لا يوجد طلاب مؤكدون</p></div></td></tr>';
+    return;
+  }
+  tbody.innerHTML = confirmed.map((b, i) => {
+    const att = attendanceDB.find(a => a.ID === b.ID && a.Lab === b.Lab);
+    const status = att ? att.status : 'absent';
+    const time = att ? att.scannedAt : '—';
+    return `<tr>
+      <td>${i + 1}</td>
+      <td class="td-name">${b.Name}</td>
+      <td class="td-id">${b.ID}</td>
+      <td>${b.Lab}</td>
+      <td class="td-device"><i class="fas fa-desktop"></i> ${b.Device}</td>
+      <td>${b.Date}</td>
+      <td><span class="badge ${status === 'present' ? 'badge-confirmed' : 'badge-cancelled'}">${status === 'present' ? '✅ حاضر' : '❌ غائب'}</span></td>
+      <td style="font-size:.78rem;color:var(--text-muted)">${time}</td>
+      <td>
+        <div class="action-btns">
+          ${status !== 'present' ? `<button class="act-btn confirm-btn" title="تسجيل حضور" onclick="markPresentByID('${b.ID}','${b.Lab}')"><i class="fas fa-check"></i></button>` : `<button class="act-btn" title="إلغاء الحضور" onclick="markAbsentByID('${b.ID}','${b.Lab}')"><i class="fas fa-times"></i></button>`}
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function searchAttendTable(q) { renderAttendTable(q); }
+
+function markPresentByID(id, lab) {
+  const b = bookingsDB.find(x => x.ID === id && x.Lab === lab);
+  if (!b) return;
+  const ex = attendanceDB.find(a => a.ID === id && a.Lab === lab);
+  if (ex) ex.status = 'present';
+  else attendanceDB.push({ ID:b.ID, Name:b.Name, Lab:b.Lab, Device:b.Device, Date:b.Date, Time:b.Time, Phone:b.Phone, status:'present', scannedAt:new Date().toLocaleTimeString('ar-EG') });
+  saveAttendance(); renderAttendLog(); renderAttendTable(); updateAttendStats(); updateBadges();
+  showToast('success', 'تم تسجيل الحضور', b.Name);
+}
+
+function markAbsentByID(id, lab) {
+  const ex = attendanceDB.find(a => a.ID === id && a.Lab === lab);
+  if (ex) { ex.status = 'absent'; ex.scannedAt = null; }
+  saveAttendance(); renderAttendLog(); renderAttendTable(); updateAttendStats(); updateBadges();
+}
+
+function updateAttendStats() {
+  const present = attendanceDB.filter(a => a.status === 'present').length;
+  const total = bookingsDB.filter(b => b.Status === 'Confirmed').length;
+  const absent = total - present;
+  const el = id => document.getElementById(id);
+  if (el('att-present')) el('att-present').textContent = present;
+  if (el('att-absent')) el('att-absent').textContent = Math.max(0, absent);
+  if (el('att-total')) el('att-total').textContent = total;
+  if (el('navBadgeAttend')) el('navBadgeAttend').textContent = present;
+}
+
+// ─── jsQR-based Camera Scanner ───
+function startScanner() {
+  // Navigate to attendance page first if not already there
+  if (!document.getElementById('page-attendance').classList.contains('active')) {
+    navigate('attendance');
+    setTimeout(startScanner, 300);
+    return;
+  }
+  if (!window.jsQR) {
+    const statusEl = document.getElementById('scanStatus');
+    statusEl.className = 'scan-idle';
+    statusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جارٍ تحميل مكتبة QR...';
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js';
+    s.onload = () => initCamera();
+    s.onerror = () => {
+      // Fallback CDN
+      const s2 = document.createElement('script');
+      s2.src = 'https://unpkg.com/jsqr@1.4.0/dist/jsQR.js';
+      s2.onload = () => initCamera();
+      s2.onerror = () => showToast('error', 'خطأ', 'تعذّر تحميل مكتبة QR — تحقق من الاتصال');
+      document.head.appendChild(s2);
+    };
+    document.head.appendChild(s);
+  } else {
+    initCamera();
+  }
+}
+
+// ══ دوال السايدبار على الموبايل ══
+const pageTitles = {
+  dashboard:['لوحة التحكم','نظرة عامة على الحجوزات والمعامل'],
+  bookings:['الحجوزات المؤكدة','سجل جميع الحجوزات المؤكدة'],
+  waitlist:['قائمة الانتظار','الطلاب المنتظرون للحصول على مقعد'],
+  labs:['إدارة المعامل','عرض وإدارة حالة كل معمل'],
+  schedule:['الجدول الزمني','جدول مواعيد المعامل الأسبوعي'],
+  attendance:['سكان الحضور بـ QR','تسجيل حضور الطلاب بمسح الـ QR Code'],
+  reports:['التقارير والإحصاءات','تقارير وتحليلات شاملة'],
+  notifications:['الإشعارات','آخر التنبيهات والأحداث'],
+  settings:['الإعدادات','إعدادات النظام والتفضيلات'],
+};
+
+// ══ Swipe to close sidebar على الموبايل ══
+(function() {
+  let touchStartX = 0;
+  document.addEventListener('touchstart', function(e) {
+    touchStartX = e.touches[0].clientX;
+  }, { passive: true });
+  document.addEventListener('touchend', function(e) {
+    const dx = e.changedTouches[0].clientX - touchStartX;
+    if (dx > 60) {
+      const sidebar = document.getElementById('sidebar');
+      if (sidebar && sidebar.classList.contains('mobile-open')) {
+        closeMobileSidebar();
+      }
+    }
+  }, { passive: true });
+})();
+
+// ══ الانتقال لصفحة الحضور من الداشبورد بدون فتح السايدبار ══
+function goToAttendance() {
+  // إغلاق السايدبار فوراً إن كان مفتوح
+  var s = document.getElementById('sidebar');
+  var b = document.getElementById('sidebarBackdrop');
+  if (s) s.classList.remove('mobile-open');
+  if (b) b.classList.remove('show');
+  document.body.style.overflow = '';
+  // الانتقال للصفحة
+  navigate('attendance');
+}
+function goToAttendanceAndScan() {
+  goToAttendance();
+  setTimeout(startScanner, 400);
+}
+
+// ══ navigate — يغلق السايدبار تلقائياً على الموبايل ══
+function navigate(page) {
+  // إغلاق السايدبار فوراً
+  closeMobileSidebar();
+
+  // scroll للأعلى
+  window.scrollTo(0, 0);
+  const mc = document.querySelector('.main-content');
+  if (mc) mc.scrollTop = 0;
+
+  document.querySelectorAll('.nav-item').forEach(i => i.classList.remove('active'));
+  document.querySelectorAll('.nav-item').forEach(i => {
+    if (i.getAttribute('onclick') && i.getAttribute('onclick').includes("'" + page + "'")) {
+      i.classList.add('active');
+    }
+  });
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.getElementById('page-' + page).classList.add('active');
+  const t = pageTitles[page] || ['', ''];
+  document.getElementById('pageTitle').textContent = t[0];
+  document.getElementById('pageSubtitle').textContent = t[1];
+  if (page === 'dashboard') renderDashboard();
+  if (page === 'bookings') renderConfirmedTable();
+  if (page === 'waitlist') renderWaitTable();
+  if (page === 'labs') renderLabsGrid();
+  if (page === 'reports') initReportChart();
+  if (page === 'attendance') { renderAttendLog(); renderAttendTable(); updateAttendStats(); }
+  if (page !== 'attendance') stopScanner();
+}
+
+function initCamera() {
+  const statusEl = document.getElementById('scanStatus');
+  statusEl.className = 'scan-idle';
+  statusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جارٍ فتح الكاميرا...';
+
+  // ══ HTTPS Check — الكاميرا تحتاج HTTPS ══
+  const isSecure = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if (!isSecure) {
+    statusEl.className = 'scan-error';
+    statusEl.innerHTML = `
+      <div style="text-align:center;padding:8px">
+        <i class="fas fa-lock" style="font-size:1.8rem;margin-bottom:10px;display:block;color:#e03030"></i>
+        <div style="font-weight:900;font-size:.95rem;margin-bottom:8px">الكاميرا تحتاج HTTPS</div>
+        <div style="font-size:.78rem;color:var(--text-muted);line-height:1.6;margin-bottom:12px">
+          المتصفح يرفض الكاميرا على ملفات عادية (file://).<br>
+          استخدم الإدخال اليدوي بالأسفل، أو ارفع الملف على خادم HTTPS.
+        </div>
+      </div>`;
+    document.getElementById('btnStartScan').style.display = 'none';
+    return;
+  }
+
+  // التحقق من دعم الكاميرا
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    statusEl.className = 'scan-error';
+    statusEl.innerHTML = '<i class="fas fa-times-circle"></i> متصفحك لا يدعم الكاميرا — جرّب Chrome أو Safari';
+    return;
+  }
+
+  // iOS Safari يحتاج https ويرفض exact facingMode في بعض الأحيان
+  const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+
+  const constraintsList = isIOS
+    ? [
+        // iOS: نبدأ بـ environment بدون exact
+        { video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } },
+        { video: { facingMode: 'environment' } },
+        { video: { facingMode: 'user' } },
+        { video: true }
+      ]
+    : [
+        // Android/Desktop: نجرب exact أولاً
+        { video: { facingMode: { exact: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } },
+        { video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } },
+        { video: { facingMode: 'environment' } },
+        { video: true }
+      ];
+
+  function tryConstraint(index) {
+    if (index >= constraintsList.length) {
+      statusEl.className = 'scan-error';
+      statusEl.innerHTML = `
+        <div style="text-align:center">
+          <i class="fas fa-times-circle" style="font-size:1.5rem;margin-bottom:8px;display:block"></i>
+          <div>تعذّر فتح الكاميرا</div>
+          <div style="font-size:.78rem;margin-top:6px;color:var(--text-muted)">
+            تأكد من: ١) السماح بالكاميرا في المتصفح ٢) استخدام HTTPS ٣) عدم استخدام الكاميرا في تطبيق آخر
+          </div>
+        </div>`;
+      return;
+    }
+
+    navigator.mediaDevices.getUserMedia(constraintsList[index])
+      .then(stream => {
+        scannerStream = stream;
+        scannerActive = true;
+
+        const video = document.getElementById('qrVideo');
+        video.srcObject = stream;
+
+        // ضروري جداً لـ iOS Safari
+        video.setAttribute('playsinline', 'true');
+        video.setAttribute('webkit-playsinline', 'true');
+        video.setAttribute('muted', 'true');
+        video.muted = true;
+        video.autoplay = true;
+
+        // iOS Safari يحتاج user gesture لـ play — بالفعل لدينا click
+        const playPromise = video.play();
+        if (playPromise !== undefined) {
+          playPromise.catch(err => {
+            console.warn('video.play() failed:', err);
+            // محاولة ثانية بعد لحظة
+            setTimeout(() => video.play().catch(() => {}), 300);
+          });
+        }
+
+        document.getElementById('btnStartScan').style.display = 'none';
+        document.getElementById('btnStopScan').style.display = 'flex';
+        statusEl.className = 'scan-idle';
+        statusEl.innerHTML = '<i class="fas fa-qrcode"></i> الكاميرا شغّالة — وجّه على QR الطالب';
+
+        // نبدأ الـ scan بعد ما الفيديو يكون جاهز
+        let scanStarted = false;
+        const startScan = () => {
+          if (!scanStarted && video.videoWidth > 0) {
+            scanStarted = true;
+            scanFrame();
+          }
+        };
+
+        video.addEventListener('loadedmetadata', startScan);
+        video.addEventListener('canplay', startScan);
+        video.addEventListener('playing', startScan);
+
+        // fallback timeout — على بعض أجهزة Android الـ events بتتأخر
+        setTimeout(() => {
+          if (!scanStarted) { scanStarted = true; scanFrame(); }
+        }, 1500);
+      })
+      .catch(err => {
+        console.warn(`Camera constraint ${index} failed:`, err.name, err.message);
+        // NotAllowedError = رفض المستخدم — مش فايدة نجرب تاني
+        if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+          statusEl.className = 'scan-error';
+          statusEl.innerHTML = `
+            <div style="text-align:center">
+              <i class="fas fa-ban" style="font-size:1.5rem;margin-bottom:8px;display:block"></i>
+              <div>تم رفض إذن الكاميرا</div>
+              <div style="font-size:.78rem;margin-top:6px;color:var(--text-muted)">
+                اضغط على أيقونة القفل 🔒 في شريط العنوان واسمح بالكاميرا
+              </div>
+            </div>`;
+          return;
+        }
+        tryConstraint(index + 1);
+      });
+  }
+
+  tryConstraint(0);
+}
+
+function scanFrame() {
+  if (!scannerActive) return;
+  const video = document.getElementById('qrVideo');
+  const canvas = document.getElementById('scannerCanvas');
+  if (!video || !canvas) return;
+
+  if (video.readyState >= video.HAVE_ENOUGH_DATA && video.videoWidth > 0) {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+    // Try both normal and inverted
+    let code = window.jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
+    if (code && code.data) {
+      markAttendance(code.data);
+    }
+  }
+  scannerAnimFrame = requestAnimationFrame(scanFrame);
+}
+
+function stopScanner() {
+  scannerActive = false;
+  if (scannerAnimFrame) { cancelAnimationFrame(scannerAnimFrame); scannerAnimFrame = null; }
+  if (scannerStream) { scannerStream.getTracks().forEach(t => t.stop()); scannerStream = null; }
+  const video = document.getElementById('qrVideo');
+  if (video) video.srcObject = null;
+  document.getElementById('btnStartScan').style.display = 'flex';
+  document.getElementById('btnStopScan').style.display = 'none';
+  setScanIdle();
+}
+
+// ══ سكان QR من صورة (fallback للموبايل على file://) ══
+function scanQRFromFile(input) {
+  if (!input.files || !input.files[0]) return;
+  const file = input.files[0];
+  const statusEl = document.getElementById('scanStatus');
+
+  statusEl.className = 'scan-warn';
+  statusEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري قراءة الكود...';
+
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    const img = new Image();
+    img.onload = function() {
+      // نرسم الصورة على canvas ونقرأ QR منها
+      const canvas = document.getElementById('scannerCanvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+      // نجرب jsQR
+      function tryDecode() {
+        if (typeof jsQR !== 'undefined') {
+          const code = jsQR(imageData.data, imageData.width, imageData.height);
+          if (code && code.data) {
+            handleQRResult(code.data);
+            // reset input للسماح بنفس الصورة مرة ثانية
+            input.value = '';
+          } else {
+            statusEl.className = 'scan-error';
+            statusEl.innerHTML = '<i class="fas fa-times-circle"></i> لم يتم التعرف على QR — جرب صورة أوضح';
+            input.value = '';
+          }
+        } else {
+          // jsQR مش محمّل بعد — ننتظر
+          setTimeout(tryDecode, 300);
+        }
+      }
+      tryDecode();
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function exportAttendanceExcel() {
+  if (!attendanceDB.length) { showToast('error', 'تحذير', 'لا يوجد بيانات حضور'); return; }
+  const data = attendanceDB.map(a => ({
+    'اسم الطالب': a.Name, 'الكود': a.ID, 'المعمل': a.Lab, 'الجهاز': a.Device,
+    'التاريخ': a.Date, 'الوقت': a.Time, 'الحالة': a.status === 'present' ? 'حاضر' : 'غائب',
+    'وقت التسجيل': a.scannedAt || '—', 'الموبايل': a.Phone
+  }));
+  const ws = XLSX.utils.json_to_sheet(data);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'كشف الحضور');
+  XLSX.writeFile(wb, 'كشف_الحضور.xlsx');
+  showToast('success', 'تم التصدير', 'كشف الحضور جاهز');
+}
+
+// ═══════════ SETTINGS ═══════════
+function saveSettings(){
+  const maxCap=parseInt(document.getElementById('maxCapacity').value)||20;
+  document.getElementById('maxCapDisp').textContent=maxCap;
+  showToast('success','تم الحفظ','تم حفظ الإعدادات بنجاح');
+}
+function changePassword(){
+  const p1=document.getElementById('newPass').value;
+  const p2=document.getElementById('newPass2').value;
+  if(!p1||p1.length<6){showToast('error','تحذير','كلمة المرور يجب أن تكون 6 أحرف على الأقل');return;}
+  if(p1!==p2){showToast('error','خطأ','كلمتا المرور غير متطابقتين');return;}
+  
+  // تحديث كلمة المرور للمستخدم الحالي
+  if(currentLoggedUser && USERS[currentLoggedUser]){
+    USERS[currentLoggedUser].pass = p1;
+    savedPasses[currentLoggedUser] = { pass: p1, forceChange: false };
+    localStorage.setItem('adminUserPasses', JSON.stringify(savedPasses));
+  }
+  adminPass = p1; // للتوافق
+  
+  document.getElementById('newPass').value='';
+  document.getElementById('newPass2').value='';
+  showToast('success','تم','تم تغيير كلمة المرور بنجاح');
+}
+function clearAllData(){
+  if(!confirm('تحذير! سيتم حذف جميع البيانات. هل أنت متأكد؟'))return;
+  bookingsDB=[];allLabs.forEach(l=>{l.current=0;l.locked=false;});
+  saveDB();renderDashboard();renderLabsGrid();
+  showToast('info','تم الحذف','تم مسح جميع البيانات');
+}
+function renderSettingsDataSize(){ document.getElementById('dataSize').textContent=bookingsDB.length+' حجز مسجل'; }
+
+// ═══════════ BADGES ═══════════
+function updateBadges(){
+  document.getElementById('navBadgeConfirmed').textContent=bookingsDB.filter(b=>b.Status==='Confirmed').length;
+  document.getElementById('navBadgeWait').textContent=bookingsDB.filter(b=>b.Status==='Waiting List').length;
+  const presentCount = attendanceDB.filter(a=>a.status==='present').length;
+  if(document.getElementById('navBadgeAttend')) document.getElementById('navBadgeAttend').textContent=presentCount;
+  renderSettingsDataSize();
+  // sync mobile bottom nav badges
+  if(typeof updateMobileBadges === 'function') updateMobileBadges();
+}
+
+// ═══════════ DARK MODE ═══════════
+function toggleDark(){
+  document.body.classList.toggle('dark');
+  const ico=document.getElementById('themeIco');
+  ico.className=document.body.classList.contains('dark')?'fas fa-sun':'fas fa-moon';
+  setTimeout(()=>{initCharts();},100);
+}
+
+// ═══════════ MODAL ═══════════
+function closeModal(id){ document.getElementById(id).classList.remove('show'); }
+document.querySelectorAll('.modal-overlay').forEach(o=>o.addEventListener('click',e=>{if(e.target===o)o.classList.remove('show');}));
+
+// ═══════════ TOAST ═══════════
+function showToast(type,title,msg){
+  const t=document.createElement('div');
+  const icon={success:'fa-check-circle',error:'fa-times-circle',info:'fa-info-circle'}[type]||'fa-info-circle';
+  t.className=`toast ${type}`;
+  t.innerHTML=`<i class="fas ${icon} ${type}"></i><div><div style="font-weight:900;font-size:.85rem">${title}</div><div style="font-size:.78rem;color:var(--text-muted);font-weight:600;margin-top:2px">${msg}</div></div>`;
+  document.getElementById('toastContainer').appendChild(t);
+  setTimeout(()=>t.remove(),4000);
+}
+
+// ═══════════ LIVE SYNC من صفحة الطلاب ═══════════
+// Firebase onValue listener بيتعامل مع الـ sync تلقائياً في أول الصفحة
+// الكود ده legacy ومش بيشتغل مع Firebase — اتعوّض بـ onValue listener
+
+let currentDetailID = '';
+let lastKnownCount = bookingsDB.length;
+
+function processSyncUpdate(newDB) {
+  // كشف الحجوزات الجديدة
+  if (newDB.length > lastKnownCount) {
+    const newest = newDB[newDB.length - 1];
+    showNewBookingAlert(newest);
+    
+    const newNotif = {
+      id: notifications.length + 1,
+      icon: 'fas fa-user-plus',
+      type: 'ni-green',
+      title: 'حجز جديد!',
+      msg: newest.Name + ' (كود: ' + newest.ID + ') حجز في ' + newest.Lab,
+      time: 'الآن',
+      read: false
+    };
+    notifications.unshift(newNotif);
+    document.getElementById('navBadgeNotif').textContent = notifications.filter(n=>!n.read).length;
+    showToast('info', 'حجز جديد 🎓', newest.Name + ' — ' + newest.Lab);
+  }
+  
+  lastKnownCount = newDB.length;
+  bookingsDB = newDB;
+  
+  allLabs.forEach(lab => {
+    lab.current = bookingsDB.filter(b => b.Lab === lab.name).length;
+  });
+  
+  renderDashboard();
+  renderLabsGrid();
+  renderConfirmedTable();
+  renderWaitTable();
+  updateBadges();
+  checkLabCapacityWarnings();
+}
+
+function showNewBookingAlert(booking) {
+  const alert = document.getElementById('newBookingAlert');
+  document.getElementById('alertTitle').textContent = `حجز جديد! 🎓 ${booking.Name}`;
+  document.getElementById('alertDetail').textContent = `${booking.Lab} — جهاز ${booking.Device} — ${booking.Status === 'Confirmed' ? '✅ مؤكد' : '⏳ انتظار'}`;
+  document.getElementById('alertTime').textContent = `كود: ${booking.ID} | موبايل: ${booking.Phone}`;
+  alert.classList.add('show');
+  setTimeout(() => alert.classList.remove('show'), 5000);
+}
+
+// ═══════════ FILTER BY LAB (DASHBOARD) ═══════════
+function filterByLabDashboard(lab) {
+  filteredData = [...bookingsDB].reverse().filter(b => lab ? b.Lab === lab : true);
+  currentPage = 1; renderTable();
+}
+
+// ═══════════ STUDENT DETAIL MODAL ═══════════
+function showStudentDetail(id) {
+  const b = bookingsDB.find(b => b.ID === id);
+  if (!b) return;
+  currentDetailID = id;
+  document.getElementById('studentDetailContent').innerHTML = `
+    <div class="sd-row"><div class="sd-label">الاسم</div><div class="sd-value">${b.Name}</div></div>
+    <div class="sd-row"><div class="sd-label">الكود الأكاديمي</div><div class="sd-value" style="font-family:monospace">${b.ID}</div></div>
+    <div class="sd-row"><div class="sd-label">رقم الموبايل</div><div class="sd-value" style="direction:ltr">${b.Phone}</div></div>
+    <div class="sd-row"><div class="sd-label">المعمل</div><div class="sd-value">${b.Lab}</div></div>
+    <div class="sd-row"><div class="sd-label">رقم الجهاز</div><div class="sd-value"><i class="fas fa-desktop" style="color:var(--navy-mid)"></i> ${b.Device}</div></div>
+    <div class="sd-row"><div class="sd-label">تاريخ الحجز</div><div class="sd-value">${b.Date}</div></div>
+    <div class="sd-row"><div class="sd-label">الوقت</div><div class="sd-value">${b.Time}</div></div>
+    <div class="sd-row"><div class="sd-label">الحالة</div><div class="sd-value"><span class="badge ${b.Status==='Confirmed'?'badge-confirmed':'badge-waiting'}">${b.Status==='Confirmed'?'✅ مؤكد':'⏳ انتظار'}</span></div></div>
+  `;
+  document.getElementById('studentModal').classList.add('show');
+}
+function promoteFromDetail() {
+  promoteOne(currentDetailID);
+  closeModal('studentModal');
+}
+function deleteFromDetail() {
+  deleteBooking(currentDetailID);
+  closeModal('studentModal');
+}
+
+// ═══════════ LAB CAPACITY WARNINGS ═══════════
+function checkLabCapacityWarnings() {
+  const warnings = allLabs.filter(l => l.current >= MAX_CAP * 0.8 && l.current < MAX_CAP);
+  const fulls = allLabs.filter(l => l.current >= MAX_CAP);
+  
+  warnings.forEach(l => {
+    showToast('info', 'تحذير سعة', `${l.name}: وصل ${l.current}/${MAX_CAP}`);
+  });
+  fulls.forEach(l => {
+    showToast('error', 'معمل ممتلئ!', `${l.name} امتلأ بالكامل`);
+  });
+}
+
+// ═══════════ STORAGE (FIREBASE) ═══════════
+function saveDB() {
+  if (window.saveBookingsToFirebase) {
+    window.saveBookingsToFirebase(bookingsDB);
+  } else {
+    // fallback
+    localStorage.setItem('adminBookings', JSON.stringify(bookingsDB));
+    localStorage.setItem('adminBookings_updated', Date.now().toString());
+  }
+}
+
+
+// ═══════════ KEYBOARD ═══════════
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){document.querySelectorAll('.modal-overlay.show').forEach(m=>m.classList.remove('show'));}
+  if(e.ctrlKey&&e.key==='e'){e.preventDefault();exportExcel();}
+});
+
+// ═══════════ SIDEBAR INIT — يضمن السايدبار مغلق على الموبايل ═══════════
+(function initSidebar() {
+  function checkSidebar() {
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebarBackdrop');
+    if (!sidebar || !backdrop) return;
+    if (window.innerWidth <= 768) {
+      sidebar.classList.remove('mobile-open');
+      backdrop.classList.remove('show');
+      document.body.style.overflow = '';
+    }
+  }
+  // تشغيل فور تحميل الصفحة
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', checkSidebar);
+  } else {
+    checkSidebar();
+  }
+  // وعند تغيير حجم الشاشة
+  window.addEventListener('resize', checkSidebar);
+})();
+
+// Demo data if empty — سيتم تجاهله لو Firebase عنده بيانات
+// (Firebase listener سيعوض هذه البيانات تلقائياً)
+</script>
+</body>
+</html>
